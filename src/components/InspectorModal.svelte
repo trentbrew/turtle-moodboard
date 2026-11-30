@@ -134,6 +134,15 @@
 
         {#if item.meta}
           <p class="vibe-desc">{item.meta.description}</p>
+          {#if item.meta.tension}
+            <button type="button" class="froggo-tension" onclick={() => onSearchTerm(item.meta!.tension!)}>
+              <span>Tension</span>
+              <strong>{item.meta.tension}</strong>
+            </button>
+          {/if}
+          {#if item.meta.observation}
+            <p class="froggo-obs">🐸 {item.meta.observation}</p>
+          {/if}
 
           <div class="syn-grid">
             <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.mood)}>
@@ -390,6 +399,40 @@
     font-size: 0.82rem;
     line-height: 1.5;
     color: var(--fg);
+  }
+
+  .froggo-tension {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    text-align: left;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.4rem 0.55rem;
+  }
+
+  .froggo-tension span {
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    text-transform: uppercase;
+    color: var(--muted);
+    flex-shrink: 0;
+  }
+
+  .froggo-tension strong {
+    font-size: 0.76rem;
+    font-weight: 600;
+  }
+
+  .froggo-obs {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.48;
+    font-style: italic;
+    color: var(--fg);
+    border-left: 2px solid var(--border-strong);
+    padding-left: 0.55rem;
   }
 
   .vibe-hint {

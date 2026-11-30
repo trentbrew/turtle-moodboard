@@ -65,6 +65,7 @@
   let hubConnected = $state(false)
   let boardOpen = $state(false)
   let saving = $state(false)
+  let curating = $state(false)
   let urlModalOpen = $state(false)
   let urlDraft = $state("")
   let urlImporting = $state(false)
@@ -372,6 +373,33 @@
       }
     } finally {
       saving = false
+    }
+  }
+
+  async function curateWithFroggo() {
+    if (curating || board.items.length === 0) return
+    curating = true
+    try {
+      const res = await fetch(`/api/boards/${encodeURIComponent(board.id)}/curate`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          board,
+          provider: selectedProvider,
+          model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
+          applyDirection: true,
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; doc?: MoodboardDoc; error?: string }
+      if (res.ok && data.ok && data.doc) {
+        board = data.doc
+        showToast("Jean Froggo curated this board")
+        await refreshBoardsAndGuides()
+      } else {
+        showToast(data.error ?? "Froggo curation failed")
+      }
+    } finally {
+      curating = false
     }
   }
 
@@ -740,6 +768,7 @@
       {styleGuides}
       {hubConnected}
       {saving}
+      {curating}
       onUpdateBoard={(patch) => (board = { ...board, ...patch, updatedAt: new Date().toISOString() })}
       onUpdateItemNote={(id, note) =>
         (board = {
@@ -766,6 +795,7 @@
         source = "local"
         void runSearch(false)
       }}
+      onCurateWithFroggo={curateWithFroggo}
       onSave={() => saveBoard(false)}
       onSaveNew={() => saveBoard(true)}
       onLoadBoard={(doc) => {

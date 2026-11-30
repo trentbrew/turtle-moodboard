@@ -1,7 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
-import type { OllamaModelInfo, SynaestheticMeta, VisionProviderId, VisionProviderInfo } from "./types"
+import type {
+  FroggoCritique,
+  MoodboardDoc,
+  OllamaModelInfo,
+  SynaestheticMeta,
+  VisionProviderId,
+  VisionProviderInfo,
+} from "./types"
 
 const DEFAULT_OLLAMA_URL = process.env.OLLAMA_HOST || "http://127.0.0.1:11434"
 const MIN_SAFE_MEM_MB = 1200
@@ -46,12 +53,28 @@ export const SYNAESTHETIC_SCHEMA = {
       required: ["keySignature", "tempo", "sonicProfile", "temperature", "tactileWeight", "season"],
     },
     tags: { type: "array", items: { type: "string" } },
+    tension: { type: "string" },
+    observation: { type: "string" },
   },
-  required: ["description", "mood", "feeling", "textures", "lighting", "synaesthesia", "tags"],
+  required: ["description", "mood", "feeling", "textures", "lighting", "synaesthesia", "tags", "tension", "observation"],
 } as const
 
-const ANALYSIS_PROMPT = `Analyze this visual reference for an art direction & design moodboard.
-Be concise, evocative, and concrete (no filler). Return valid JSON matching the schema:
+export const FROGGO_BOARD_SCHEMA = {
+  type: "object",
+  properties: {
+    thesis: { type: "string" },
+    direction: { type: "string" },
+    tensions: { type: "array", items: { type: "string" } },
+    systemsAndMaterials: { type: "array", items: { type: "string" } },
+    missingCounterweight: { type: "string" },
+    tags: { type: "array", items: { type: "string" } },
+    voiceNote: { type: "string" },
+  },
+  required: ["thesis", "direction", "tensions", "systemsAndMaterials", "missingCounterweight", "tags", "voiceNote"],
+} as const
+
+const ANALYSIS_PROMPT = `Analyze this visual reference for an art direction & design moodboard through the lens of Jean Froggo — an attentive, multidisciplinary critic drawing on Art & Design, Engineering, Science, Music, Philosophy, and History.
+Be concise, evocative, and anchored in visible evidence (no filler, no invented biography). Return valid JSON matching the schema:
 - description: 1-2 sentences describing subject, framing, and visual character.
 - mood: 2-4 words capturing atmosphere (e.g. "quiet melancholic stillness").
 - feeling: short emotional register phrase (e.g. "grounded nostalgia, subtle tension").
@@ -64,7 +87,21 @@ Be concise, evocative, and concrete (no filler). Return valid JSON matching the 
   - temperature: thermal quality (e.g. "cool mineral", "sun-baked amber").
   - tactileWeight: physical weight/density (e.g. "heavy & grounded", "airy & translucent").
   - season: time of day / season (e.g. "late autumn overcast").
-- tags: 5-8 concise lowercase search tags.`
+- tags: 5-8 concise lowercase search tags.
+- tension: the central visual, material, or emotional contradiction beneath the composition (3-8 words, e.g. "monastic stillness vs. industrial hardware").
+- observation: 1 sharp sentence on what is structurally or emotionally at stake (how form, material intelligence, or deliberate absence makes the piece resonate).`
+
+const FROGGO_BOARD_PROMPT = `You are Jean Froggo — a thoughtful, ribbeting art critic and polymath interpreter of worlds (drawing across Art & Design, Engineering, Science, Music, Philosophy, and History).
+Principles: Look longer. Find the structure beneath the chaos. Recognize that beauty and truth are not always companions. Ground emotional possibilities in visual evidence, and leave room for mystery.
+
+Synthesize the entire moodboard below into a crisp curatorial reading. Return valid JSON matching the schema:
+- thesis: 1-2 sentences naming the "invisible architecture" connecting this collection as a whole.
+- direction: 1-2 concrete art-direction sentences summarizing palette, material intelligence, lighting, and pacing for a designer building from this board.
+- tensions: 2-4 concise productive contradictions or polarities running across the pins.
+- systemsAndMaterials: 2-4 recurring structural, engineering, acoustic, or compositional principles at work.
+- missingCounterweight: 1 sentence naming what is deliberately absent—or what contrasting element would sharpen the collection's stakes.
+- tags: 5-8 concise lowercase board-level tags.
+- voiceNote: 1 short, wry, perceptive Jean Froggo closing remark leaving the conversation open.`
 
 export function readAvailableMemMb(procMemPath = "/proc/meminfo"): number | null {
   try {
@@ -100,6 +137,49 @@ export async function imageFileToJpegBase64(filePath: string, maxDim = 320): Pro
   if (!existsSync(filePath)) return null
   const proc = Bun.spawn(
     ["magick", `${filePath}[0]`, "-auto-orient", "-thumbnail", `${maxDim}x${maxDim}>`, "-quality", "82", "jpeg:-"],
+    { stdout: "pipe", stderr: "ignore" },
+  )
+  const bytes = new Uint8Array(await new Response(proc.stdout).arrayBuffer())
+  const code = await proc.exited
+  if (code !== 0 || bytes.length === 0) return null
+  return Buffer.from(bytes).toString("base64")
+}
+
+/** Build a compact 4xN contact-sheet JPEG base64 from up to 12 evenly sampled local thumbnails. */
+export async function buildContactSheetBase64(filePaths: string[], maxTiles = 12): Promise<string | null> {
+  const existing = filePaths.filter((p) => existsSync(p))
+  if (existing.length === 0) return null
+  const sampled: string[] = []
+  if (existing.length <= maxTiles) {
+    sampled.push(...existing)
+  } else {
+    for (let i = 0; i < maxTiles; i++) {
+      const idx = Math.floor((i * existing.length) / maxTiles)
+      sampled.push(existing[idx]!)
+    }
+  }
+  const proc = Bun.spawn(
+    [
+      "magick",
+      "montage",
+      ...sampled.map((p) => `${p}[0]`),
+      "-auto-orient",
+      "-thumbnail",
+      "160x160^",
+      "-gravity",
+      "center",
+      "-extent",
+      "160x160",
+      "-tile",
+      "4x",
+      "-geometry",
+      "+2+2",
+      "-background",
+      "#0b0c0e",
+      "-quality",
+      "80",
+      "jpeg:-",
+    ],
     { stdout: "pipe", stderr: "ignore" },
   )
   const bytes = new Uint8Array(await new Response(proc.stdout).arrayBuffer())
@@ -154,8 +234,35 @@ export function normalizeSynaestheticMeta(raw: unknown, model: string): Synaesth
       season: str(syn.season, "overcast"),
     },
     tags: strArr(obj.tags).map((t) => t.toLowerCase()),
+    ...(str(obj.tension) ? { tension: str(obj.tension) } : {}),
+    ...(str(obj.observation) ? { observation: str(obj.observation) } : {}),
     model,
     analyzedAt: new Date().toISOString(),
+  }
+}
+
+export function normalizeFroggoCritique(raw: unknown, model: string): FroggoCritique {
+  const obj = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
+  const str = (v: unknown, fallback = "") => (typeof v === "string" ? v.trim() : fallback)
+  const strArr = (v: unknown, limit = 6) =>
+    Array.isArray(v)
+      ? v
+          .filter((x): x is string => typeof x === "string")
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, limit)
+      : []
+
+  return {
+    thesis: str(obj.thesis, "A collection held together by quiet structural affinities."),
+    direction: str(obj.direction, "Tactile contrast balanced by measured negative space."),
+    tensions: strArr(obj.tensions, 5),
+    systemsAndMaterials: strArr(obj.systemsAndMaterials, 5),
+    missingCounterweight: str(obj.missingCounterweight, "A deliberate point of raw friction could sharpen the stakes."),
+    tags: strArr(obj.tags, 8).map((t) => t.toLowerCase()),
+    voiceNote: str(obj.voiceNote, "Look longer — the quietest detail on the wall may be carrying the room."),
+    model,
+    curatedAt: new Date().toISOString(),
   }
 }
 
@@ -344,27 +451,27 @@ export class VisionAnalyzer {
     }
   }
 
-  private async runGemini(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+  private async runGeminiJson(
+    prompt: string,
+    schema: unknown,
+    model: string,
+    imageBase64?: string,
+  ): Promise<{ raw: unknown; model: string }> {
     const key = this.apiKeys().gemini
     if (!key) throw new Error("GEMINI_API_KEY not configured")
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
+    const parts: Array<Record<string, unknown>> = [{ text: prompt }]
+    if (imageBase64) parts.push({ inlineData: { mimeType: "image/jpeg", data: imageBase64 } })
+
     const res = await this.fetchImpl(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        contents: [
-          {
-            role: "user",
-            parts: [
-              { text: prompt },
-              { inlineData: { mimeType: "image/jpeg", data: imageBase64 } },
-            ],
-          },
-        ],
+        contents: [{ role: "user", parts }],
         generationConfig: {
           temperature: 0.35,
           responseMimeType: "application/json",
-          responseSchema: SYNAESTHETIC_SCHEMA,
+          responseSchema: schema,
         },
       }),
       signal: AbortSignal.timeout(30_000),
@@ -377,12 +484,20 @@ export class VisionAnalyzer {
       candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
     }
     const text = json.candidates?.[0]?.content?.parts?.[0]?.text ?? ""
-    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+    return { raw: parseJsonFromText(text), model }
   }
 
-  private async runOpenAI(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+  private async runOpenAIJson(
+    prompt: string,
+    model: string,
+    imageBase64?: string,
+  ): Promise<{ raw: unknown; model: string }> {
     const key = this.apiKeys().openai
     if (!key) throw new Error("OPENAI_API_KEY not configured")
+    const content: Array<Record<string, unknown>> = [{ type: "text", text: `${prompt}\nRespond strictly with JSON.` }]
+    if (imageBase64) {
+      content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}`, detail: "low" } })
+    }
     const res = await this.fetchImpl("https://api.openai.com/v1/chat/completions", {
       method: "POST",
       headers: {
@@ -393,15 +508,7 @@ export class VisionAnalyzer {
         model,
         temperature: 0.35,
         response_format: { type: "json_object" },
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: `${prompt}\nRespond strictly with JSON.` },
-              { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}`, detail: "low" } },
-            ],
-          },
-        ],
+        messages: [{ role: "user", content }],
       }),
       signal: AbortSignal.timeout(30_000),
     })
@@ -411,12 +518,22 @@ export class VisionAnalyzer {
     }
     const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
     const text = json.choices?.[0]?.message?.content ?? ""
-    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+    return { raw: parseJsonFromText(text), model }
   }
 
-  private async runAnthropic(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+  private async runAnthropicJson(
+    prompt: string,
+    model: string,
+    imageBase64?: string,
+  ): Promise<{ raw: unknown; model: string }> {
     const key = this.apiKeys().anthropic
     if (!key) throw new Error("ANTHROPIC_API_KEY not configured")
+    const content: Array<Record<string, unknown>> = []
+    if (imageBase64) {
+      content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: imageBase64 } })
+    }
+    content.push({ type: "text", text: `${prompt}\nReturn ONLY raw JSON matching the schema.` })
+
     const res = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
       method: "POST",
       headers: {
@@ -426,20 +543,9 @@ export class VisionAnalyzer {
       },
       body: JSON.stringify({
         model,
-        max_tokens: 512,
+        max_tokens: 768,
         temperature: 0.35,
-        messages: [
-          {
-            role: "user",
-            content: [
-              {
-                type: "image",
-                source: { type: "base64", media_type: "image/jpeg", data: imageBase64 },
-              },
-              { type: "text", text: `${prompt}\nReturn ONLY raw JSON matching the schema.` },
-            ],
-          },
-        ],
+        messages: [{ role: "user", content }],
       }),
       signal: AbortSignal.timeout(30_000),
     })
@@ -449,15 +555,16 @@ export class VisionAnalyzer {
     }
     const json = (await res.json()) as { content?: Array<{ text?: string }> }
     const text = json.content?.[0]?.text ?? ""
-    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+    return { raw: parseJsonFromText(text), model }
   }
 
-  private async runOllama(
+  private async runOllamaJson(
     prompt: string,
-    imageBase64: string,
+    schema: unknown,
+    imageBase64?: string,
     model?: string,
     availableMemMb?: number | null,
-  ): Promise<SynaestheticMeta> {
+  ): Promise<{ raw: unknown; model: string }> {
     const avail = availableMemMb === undefined ? readAvailableMemMb() : availableMemMb
     const status = await this.inspectOllama()
     if (!status.reachable) {
@@ -480,6 +587,9 @@ export class VisionAnalyzer {
       throw new Error(`Refusing to auto-load ${chosenModel} (${modelInfo.sizeGb} GB)`)
     }
 
+    const message: Record<string, unknown> = { role: "user", content: prompt }
+    if (imageBase64) message.images = [imageBase64]
+
     const res = await this.fetchImpl(`${this.baseUrl}/api/chat`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -488,20 +598,14 @@ export class VisionAnalyzer {
         stream: false,
         think: false,
         keep_alive: "30s",
-        format: SYNAESTHETIC_SCHEMA,
+        format: schema,
         options: {
-          num_ctx: 2048,
-          num_predict: 320,
+          num_ctx: imageBase64 ? 2048 : 4096,
+          num_predict: imageBase64 ? 320 : 512,
           num_thread: 2,
           temperature: 0.35,
         },
-        messages: [
-          {
-            role: "user",
-            content: prompt,
-            images: [imageBase64],
-          },
-        ],
+        messages: [message],
       }),
       signal: AbortSignal.timeout(90_000),
     })
@@ -513,7 +617,7 @@ export class VisionAnalyzer {
 
     const data = (await res.json()) as { message?: { content?: string }; response?: string }
     const rawText = data.message?.content ?? data.response ?? ""
-    return normalizeSynaestheticMeta(parseJsonFromText(rawText), chosenModel)
+    return { raw: parseJsonFromText(rawText), model: chosenModel }
   }
 
   private async invokeAgy(
@@ -556,17 +660,48 @@ export class VisionAnalyzer {
     return envelope
   }
 
-  private async runAgy(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+  private async runAgyJson(
+    prompt: string,
+    schema: unknown,
+    model: string,
+    imageBase64?: string,
+  ): Promise<{ raw: unknown; model: string }> {
+    if (!imageBase64) {
+      return { raw: await this.invokeAgy(prompt, schema, [], model), model }
+    }
     const dir = join(tmpdir(), "turtle-moodboard-agy")
     mkdirSync(dir, { recursive: true })
     const tmpPath = join(dir, `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`)
     writeFileSync(tmpPath, Buffer.from(imageBase64, "base64"))
     try {
       const fullPrompt = `Read the image at ${tmpPath} using read_file.\n${prompt}`
-      const raw = await this.invokeAgy(fullPrompt, SYNAESTHETIC_SCHEMA, [dir], model)
-      return normalizeSynaestheticMeta(raw, model)
+      return { raw: await this.invokeAgy(fullPrompt, schema, [dir], model), model }
     } finally {
       rmSync(tmpPath, { force: true })
+    }
+  }
+
+  private async runProviderJson(opts: {
+    prompt: string
+    schema: unknown
+    imageBase64?: string
+    provider?: VisionProviderId
+    model?: string
+    availableMemMb?: number | null
+  }): Promise<{ raw: unknown; model: string }> {
+    const provider = await this.resolveProvider(opts.provider)
+    switch (provider) {
+      case "gemini":
+        return this.runGeminiJson(opts.prompt, opts.schema, opts.model || DEFAULT_CLOUD_MODELS.gemini, opts.imageBase64)
+      case "openai":
+        return this.runOpenAIJson(opts.prompt, opts.model || DEFAULT_CLOUD_MODELS.openai, opts.imageBase64)
+      case "anthropic":
+        return this.runAnthropicJson(opts.prompt, opts.model || DEFAULT_CLOUD_MODELS.anthropic, opts.imageBase64)
+      case "agy":
+        return this.runAgyJson(opts.prompt, opts.schema, opts.model || DEFAULT_CLOUD_MODELS.agy, opts.imageBase64)
+      case "ollama":
+      default:
+        return this.runOllamaJson(opts.prompt, opts.schema, opts.imageBase64, opts.model, opts.availableMemMb)
     }
   }
 
@@ -626,7 +761,6 @@ export class VisionAnalyzer {
     extraContext?: string
     availableMemMb?: number | null
   }): Promise<SynaestheticMeta> {
-    const provider = await this.resolveProvider(opts.provider)
     const paletteNote =
       opts.paletteHint && opts.paletteHint.length > 0
         ? `\nExtracted palette swatches: ${opts.paletteHint.join(", ")}.`
@@ -634,19 +768,63 @@ export class VisionAnalyzer {
     const extra = opts.extraContext ? `\n${opts.extraContext}` : ""
     const prompt = `${ANALYSIS_PROMPT}${paletteNote}${extra}`
 
-    switch (provider) {
-      case "gemini":
-        return this.runGemini(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.gemini)
-      case "openai":
-        return this.runOpenAI(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.openai)
-      case "anthropic":
-        return this.runAnthropic(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.anthropic)
-      case "agy":
-        return this.runAgy(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.agy)
-      case "ollama":
-      default:
-        return this.runOllama(prompt, opts.imageBase64, opts.model, opts.availableMemMb)
-    }
+    const { raw, model } = await this.runProviderJson({
+      prompt,
+      schema: SYNAESTHETIC_SCHEMA,
+      imageBase64: opts.imageBase64,
+      provider: opts.provider,
+      model: opts.model,
+      availableMemMb: opts.availableMemMb,
+    })
+    return normalizeSynaestheticMeta(raw, model)
+  }
+
+  /** Synthesize an entire MoodboardDoc into a Jean Froggo curatorial reading + art direction. */
+  async curateBoardWithFroggo(opts: {
+    board: MoodboardDoc
+    contactSheetBase64?: string | null
+    provider?: VisionProviderId
+    model?: string
+    availableMemMb?: number | null
+  }): Promise<FroggoCritique> {
+    const { board } = opts
+    const itemSummaries = board.items.slice(0, 100).map((item, idx) => {
+      const parts = [`${idx + 1}. "${item.title}"`]
+      if (item.meta?.mood) parts.push(`mood=${item.meta.mood}`)
+      if (item.meta?.feeling) parts.push(`feeling=${item.meta.feeling}`)
+      if (item.meta?.tension) parts.push(`tension=${item.meta.tension}`)
+      if (item.meta?.observation) parts.push(`note="${item.meta.observation}"`)
+      else if (item.meta?.description) parts.push(`desc="${item.meta.description.slice(0, 120)}"`)
+      if (item.meta?.synaesthesia?.keySignature) parts.push(`key=${item.meta.synaesthesia.keySignature}`)
+      if (item.meta?.textures?.length) parts.push(`textures=[${item.meta.textures.slice(0, 4).join(", ")}]`)
+      if (item.palette.length) parts.push(`palette=${item.palette.slice(0, 3).join("/")}`)
+      return parts.join(" · ")
+    })
+
+    const prompt = [
+      FROGGO_BOARD_PROMPT,
+      "",
+      `Board title: "${board.name}" (${board.items.length} references)`,
+      board.boardPalette.length > 0 ? `Synthesized board palette: ${board.boardPalette.join(", ")}` : "",
+      board.direction ? `Existing direction note: ${board.direction}` : "",
+      board.tags.length > 0 ? `Existing tags: ${board.tags.join(", ")}` : "",
+      opts.contactSheetBase64 ? "Attached image: 4xN visual contact sheet sampling the board wall." : "",
+      "",
+      "Pinned references:",
+      ...(itemSummaries.length > 0 ? itemSummaries : ["(empty board)"]),
+    ]
+      .filter(Boolean)
+      .join("\n")
+
+    const { raw, model } = await this.runProviderJson({
+      prompt,
+      schema: FROGGO_BOARD_SCHEMA,
+      imageBase64: opts.contactSheetBase64 ?? undefined,
+      provider: opts.provider,
+      model: opts.model,
+      availableMemMb: opts.availableMemMb,
+    })
+    return normalizeFroggoCritique(raw, model)
   }
 
   async analyzeVideoGrid(opts: {

@@ -10,7 +10,7 @@ import type { VisualSourceAdapter } from "./lib/sources/types"
 import { MoodboardStore, normalizeBoardId, slugifyMoodboardId } from "./lib/trellis-store"
 import type { MoodboardDoc, PinnedReference, ReferenceItem, ReferenceSource, VisionProviderId, VisionStatus } from "./lib/types"
 import { ingestVideo } from "./lib/video-ingest"
-import { imageFileToJpegBase64, readAvailableMemMb, VisionAnalyzer } from "./lib/vision-analyzer"
+import { buildContactSheetBase64, imageFileToJpegBase64, readAvailableMemMb, VisionAnalyzer } from "./lib/vision-analyzer"
 import { type IndexedImageRow, VisualIndex } from "./lib/visual-index"
 import {
   API_VERSION,
@@ -200,6 +200,57 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     }
   }
 
+  async function curateBoardDoc(
+    boardId: string,
+    opts: {
+      board?: MoodboardDoc
+      provider?: VisionProviderId
+      model?: string
+      applyDirection?: boolean
+    } = {},
+  ) {
+    const normId = normalizeBoardId(boardId)
+    const { docs } = await store.listBoards()
+    const targetBoard = opts.board ? { ...opts.board, id: normId } : docs.find((d) => d.id === normId)
+    if (!targetBoard) {
+      throw new Error(`Board not found: ${normId}`)
+    }
+
+    const thumbPaths = targetBoard.items
+      .map((item) => {
+        const row = index.getById(item.id)
+        if (row?.thumb_path && existsSync(row.thumb_path)) return row.thumb_path
+        if (row?.path_or_url && !/^https?:\/\//i.test(row.path_or_url) && existsSync(row.path_or_url)) {
+          return row.path_or_url
+        }
+        return null
+      })
+      .filter((p): p is string => Boolean(p))
+
+    const contactSheetBase64 = await buildContactSheetBase64(thumbPaths)
+    const critique = await vision.curateBoardWithFroggo({
+      board: targetBoard,
+      contactSheetBase64,
+      provider: opts.provider,
+      model: opts.model,
+    })
+
+    const shouldApplyDirection =
+      opts.applyDirection !== false &&
+      (!targetBoard.direction.trim() ||
+        targetBoard.direction.startsWith("Imported from Pinterest") ||
+        opts.applyDirection === true)
+
+    const mergedTags = [...new Set([...targetBoard.tags, ...critique.tags])].slice(0, 16)
+    const saved = await store.saveBoard({
+      ...targetBoard,
+      direction: shouldApplyDirection ? critique.direction : targetBoard.direction,
+      tags: mergedTags,
+      critique,
+    })
+    return { ...saved, critique }
+  }
+
   async function runVisionBatchRows(
     rows: IndexedImageRow[],
     model?: string,
@@ -260,37 +311,44 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           }
         })
         await Promise.all(workers)
-        return
+      } else {
+        const concurrency = activeProvider === "ollama" ? 1 : Math.min(6, rows.length)
+        let cursor = 0
+
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (cursor < rows.length && !batchCancel) {
+            const row = rows[cursor++]!
+            try {
+              const img = await resolveImageBase64(row.id)
+              if (!img) {
+                batchDone++
+                continue
+              }
+              const meta = await vision.analyzeBase64({
+                imageBase64: img.base64,
+                provider: activeProvider,
+                model,
+                paletteHint: img.palette,
+              })
+              await persistMeta(row.id, meta)
+            } catch (err) {
+              visionLastError = err instanceof Error ? err.message : "batch item failed"
+              if (activeProvider === "ollama") throw err
+            } finally {
+              batchDone++
+            }
+          }
+        })
+        await Promise.all(workers)
       }
 
-      const concurrency = activeProvider === "ollama" ? 1 : Math.min(6, rows.length)
-      let cursor = 0
-
-      const workers = Array.from({ length: concurrency }, async () => {
-        while (cursor < rows.length && !batchCancel) {
-          const row = rows[cursor++]!
-          try {
-            const img = await resolveImageBase64(row.id)
-            if (!img) {
-              batchDone++
-              continue
-            }
-            const meta = await vision.analyzeBase64({
-              imageBase64: img.base64,
-              provider: activeProvider,
-              model,
-              paletteHint: img.palette,
-            })
-            await persistMeta(row.id, meta)
-          } catch (err) {
-            visionLastError = err instanceof Error ? err.message : "batch item failed"
-            if (activeProvider === "ollama") throw err
-          } finally {
-            batchDone++
-          }
+      if (targetBoardId && !batchCancel) {
+        try {
+          await curateBoardDoc(targetBoardId, { provider: activeProvider, model, applyDirection: true })
+        } catch (err) {
+          visionLastError = err instanceof Error ? err.message : "board curation failed"
         }
-      })
-      await Promise.all(workers)
+      }
     } catch (err) {
       visionLastError = err instanceof Error ? err.message : "batch paused"
     } finally {
@@ -415,6 +473,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       linkedStyleGuideId: existing?.linkedStyleGuideId,
       items: mergedPinned,
       boardPalette: synthesizeBoardPalette(mergedPinned.map((i) => i.palette), 5),
+      critique: existing?.critique,
       updatedAt: nowIso,
     })
 
@@ -427,31 +486,51 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         .map((e) => index.getById(e.item.id))
         .filter((r): r is IndexedImageRow => Boolean(r && !r.meta_json))
 
+      const checkReady = async (providerId: VisionProviderId) => {
+        if (providerId === "ollama") {
+          const ollama = await vision.inspectOllama()
+          if (!ollama.reachable) return { ready: false, reason: "Ollama not reachable" }
+          if (!opts.model && !ollama.selectedModel) return { ready: false, reason: "no vision-capable Ollama model available" }
+          return { ready: true }
+        }
+        const providerInfo = vision.listProviders(false).providers.find((p) => p.id === providerId)
+        return providerInfo?.available
+          ? { ready: true }
+          : { ready: false, reason: `${providerId} API key not configured` }
+      }
+
       if (unanalyzed.length === 0) {
         visionSkippedReason = "all pins already analyzed"
+        if (!saved.doc.critique) {
+          const activeProvider = await vision.resolveProvider(opts.provider)
+          const statusCheck = await checkReady(activeProvider)
+          if (statusCheck.ready) {
+            if (opts.waitForVision) {
+              const curated = await curateBoardDoc(saved.doc.id, {
+                board: saved.doc,
+                provider: activeProvider,
+                model: opts.model,
+                applyDirection: true,
+              })
+              saved.doc = curated.doc
+            } else {
+              void curateBoardDoc(saved.doc.id, {
+                board: saved.doc,
+                provider: activeProvider,
+                model: opts.model,
+                applyDirection: true,
+              }).catch(() => {})
+            }
+          }
+        }
       } else if (batchRunning) {
         visionSkippedReason = "another vision batch is already running"
       } else {
         const activeProvider = await vision.resolveProvider(opts.provider)
-        let ready = false
-        if (activeProvider === "ollama") {
-          const ollama = await vision.inspectOllama()
-          if (!ollama.reachable) {
-            visionSkippedReason = "Ollama not reachable"
-          } else if (!opts.model && !ollama.selectedModel) {
-            visionSkippedReason = "no vision-capable Ollama model available"
-          } else {
-            ready = true
-          }
+        const statusCheck = await checkReady(activeProvider)
+        if (!statusCheck.ready) {
+          visionSkippedReason = statusCheck.reason
         } else {
-          const providerInfo = vision.listProviders(false).providers.find((p) => p.id === activeProvider)
-          if (!providerInfo?.available) {
-            visionSkippedReason = `${activeProvider} API key not configured`
-          } else {
-            ready = true
-          }
-        }
-        if (ready) {
           visionStarted = true
           if (opts.waitForVision) {
             await runVisionBatchRows(unanalyzed, opts.model, saved.doc.id, activeProvider)
@@ -825,6 +904,38 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       } catch (err) {
         return Response.json(
           { ok: false, error: err instanceof Error ? err.message : "board import failed" },
+          { status: 502 },
+        )
+      }
+    }
+
+    if (url.pathname.startsWith("/api/boards/") && url.pathname.endsWith("/curate") && req.method === "POST") {
+      const id = decodeURIComponent(
+        url.pathname.slice("/api/boards/".length, url.pathname.length - "/curate".length),
+      )
+      let body: {
+        board?: MoodboardDoc
+        provider?: VisionProviderId
+        model?: string
+        applyDirection?: boolean
+      } = {}
+      try {
+        const text = await req.text()
+        if (text.trim()) body = JSON.parse(text) as typeof body
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
+      }
+      try {
+        const curated = await curateBoardDoc(id, {
+          board: body.board,
+          provider: body.provider,
+          model: body.model,
+          applyDirection: body.applyDirection ?? true,
+        })
+        return Response.json({ ok: true, ...curated })
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : "curation failed" },
           { status: 502 },
         )
       }

@@ -3,7 +3,15 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { boardsFile } from "../paths"
 import { synthesizeBoardPalette } from "./color-signature"
-import type { MoodboardDoc, PinnedReference, ReferenceItem, StyleGuideSummary, SynaestheticMeta, VideoReference } from "./types"
+import type {
+  FroggoCritique,
+  MoodboardDoc,
+  PinnedReference,
+  ReferenceItem,
+  StyleGuideSummary,
+  SynaestheticMeta,
+  VideoReference,
+} from "./types"
 
 export interface HubTarget {
   url: string
@@ -71,6 +79,8 @@ function hubEntityToBoard(entity: {
     boardPalette: Array.isArray(attrs.boardPalette)
       ? (attrs.boardPalette as string[])
       : synthesizeBoardPalette((attrs.items as MoodboardDoc["items"]).map((i) => i.palette ?? [])),
+    critique:
+      attrs.critique && typeof attrs.critique === "object" ? (attrs.critique as FroggoCritique) : undefined,
     updatedAt: typeof attrs.updatedAt === "string" ? attrs.updatedAt : new Date().toISOString(),
   }
 }
@@ -169,6 +179,7 @@ export class MoodboardStore {
       linkedStyleGuideId: doc.linkedStyleGuideId ?? null,
       items: doc.items,
       boardPalette: doc.boardPalette,
+      critique: doc.critique ?? null,
       updatedAt: doc.updatedAt,
       archived: false,
     }

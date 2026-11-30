@@ -25,8 +25,22 @@ export interface SynaestheticMeta {
     season: string
   }
   tags: string[]
+  tension?: string
+  observation?: string
   model: string
   analyzedAt: string
+}
+
+export interface FroggoCritique {
+  thesis: string
+  direction: string
+  tensions: string[]
+  systemsAndMaterials: string[]
+  missingCounterweight: string
+  tags: string[]
+  voiceNote: string
+  model: string
+  curatedAt: string
 }
 
 export interface OllamaModelInfo {
@@ -113,6 +127,7 @@ export interface MoodboardDoc {
   linkedStyleGuideId?: string
   items: PinnedReference[]
   boardPalette: string[]
+  critique?: FroggoCritique
   updatedAt: string
 }
 

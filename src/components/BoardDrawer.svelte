@@ -7,12 +7,14 @@
     styleGuides: StyleGuideSummary[]
     hubConnected: boolean
     saving: boolean
+    curating: boolean
     onUpdateBoard: (patch: Partial<MoodboardDoc>) => void
     onUpdateItemNote: (id: string, note: string) => void
     onRemoveItem: (id: string) => void
     onInspectItem: (item: PinnedReference) => void
     onSendPalette: (palette: string[]) => void
     onSearchByPalette: (palette: string[]) => void
+    onCurateWithFroggo: () => void
     onSave: () => void
     onSaveNew: () => void
     onLoadBoard: (doc: MoodboardDoc) => void
@@ -26,12 +28,14 @@
     styleGuides,
     hubConnected,
     saving,
+    curating,
     onUpdateBoard,
     onUpdateItemNote,
     onRemoveItem,
     onInspectItem,
     onSendPalette,
     onSearchByPalette,
+    onCurateWithFroggo,
     onSave,
     onSaveNew,
     onLoadBoard,
@@ -150,9 +154,50 @@
       <button type="button" class="secondary-btn" disabled={saving} onclick={onSaveNew}>
         Save as New
       </button>
+      <button
+        type="button"
+        class="froggo-btn"
+        disabled={curating || board.items.length === 0}
+        onclick={onCurateWithFroggo}
+      >
+        {curating ? "Froggo is looking..." : board.critique ? "Re-curate with Froggo 🐸" : "Curate with Froggo 🐸"}
+      </button>
     </div>
 
     <div class="scroll-sections">
+      {#if board.critique}
+        <section class="froggo-card">
+          <div class="sec-head">
+            <strong>🐸 Jean Froggo Reading</strong>
+            <span class="froggo-model">{board.critique.model}</span>
+          </div>
+          <p class="froggo-thesis">{board.critique.thesis}</p>
+          {#if board.critique.tensions.length > 0}
+            <div class="froggo-group">
+              <span>Productive Tensions</span>
+              <div class="froggo-pills">
+                {#each board.critique.tensions as t}
+                  <span class="froggo-pill">{t}</span>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          {#if board.critique.systemsAndMaterials.length > 0}
+            <div class="froggo-group">
+              <span>Systems & Materials</span>
+              <div class="froggo-pills">
+                {#each board.critique.systemsAndMaterials as s}
+                  <span class="froggo-pill">{s}</span>
+                {/each}
+              </div>
+            </div>
+          {/if}
+          <p class="froggo-counter">
+            <strong>Missing counterweight:</strong> {board.critique.missingCounterweight}
+          </p>
+          <p class="froggo-voice">“{board.critique.voiceNote}”</p>
+        </section>
+      {/if}
       <section class="pinned-sec">
         <h3>Pinned References ({board.items.length})</h3>
         {#if board.items.length === 0}
@@ -369,6 +414,74 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 0.5rem;
+  }
+
+  .froggo-btn {
+    grid-column: 1 / -1;
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 0.42rem 0.75rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+  }
+
+  .froggo-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 0.7rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .froggo-model {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    color: var(--muted);
+  }
+
+  .froggo-thesis,
+  .froggo-counter,
+  .froggo-voice {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.45;
+  }
+
+  .froggo-voice {
+    font-style: italic;
+    color: var(--muted);
+    border-left: 2px solid var(--border-strong);
+    padding-left: 0.5rem;
+  }
+
+  .froggo-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .froggo-group > span {
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .froggo-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+  }
+
+  .froggo-pill {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.14rem 0.45rem;
+    font-size: 0.7rem;
   }
 
   .scroll-sections {

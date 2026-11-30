@@ -284,6 +284,8 @@ describe("Synaesthetic metadata indexing & search", () => {
         season: "autumn",
       },
       tags: ["plaster", "minimal"],
+      tension: "fragile patina vs. architectural permanence",
+      observation: "The hairline fractures carry the whole temporal weight of the surface.",
       model: "gemma4:latest",
       analyzedAt: "2026-11-30T00:00:00.000Z",
     })
@@ -291,6 +293,7 @@ describe("Synaesthetic metadata indexing & search", () => {
     expect(idx.getAnalyzedCount()).toBe(1)
     expect(idx.search({ query: "Dorian" }).items).toHaveLength(1)
     expect(idx.search({ query: "tape hiss" }).items).toHaveLength(1)
+    expect(idx.search({ query: "patina" }).items).toHaveLength(1)
 
     const handler = createRequestHandler({ index: idx, adapters: [] })
     const statusRes = await handler(new Request("http://127.0.0.1:19557/api/vision/status"))

@@ -541,6 +541,60 @@ describe("MoodboardStore and HTTP server", () => {
     expect(boards[0]!.items[0]!.meta?.model).toBe("gemini-2.5-flash-lite")
     expect(boards[0]!.items[0]!.meta?.mood).toBe("muted maritime")
 
+    // Curate board with Jean Froggo
+    const curateFetch = (async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes("generativelanguage.googleapis.com")) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      thesis: "Tidal discipline disguised as coastal minimalism.",
+                      direction: "Deep maritime slate anchored by weathered matte surfaces.",
+                      tensions: ["coastal serenity vs. mineral austerity"],
+                      systemsAndMaterials: ["low-albedo matte planes", "Dorian harmonic pacing"],
+                      missingCounterweight: "A flash of oxidized copper to fracture the quiet.",
+                      tags: ["maritime", "slate", "froggo"],
+                      voiceNote: "Even stillness has an undertow, my friend.",
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const curateHandler = createRequestHandler({
+      index,
+      store,
+      vision: new VisionAnalyzer({ fetchImpl: curateFetch, env: { GEMINI_API_KEY: "gem-test" } }),
+      uploadsRoot: join(dir, "uploads"),
+    })
+    const curRes = await curateHandler(
+      new Request("http://127.0.0.1:19557/api/boards/moodboard%3Acloud-test/curate", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ provider: "gemini" }),
+      }),
+    )
+    const curBody = (await curRes.json()) as {
+      ok: boolean
+      doc: MoodboardDoc
+      critique: { thesis: string; missingCounterweight: string; voiceNote: string }
+    }
+    expect(curRes.status).toBe(200)
+    expect(curBody.ok).toBe(true)
+    expect(curBody.critique.thesis).toContain("Tidal discipline")
+    expect(curBody.doc.direction).toContain("Deep maritime slate")
+    expect(curBody.doc.critique?.voiceNote).toContain("undertow")
+    expect(curBody.doc.tags).toContain("froggo")
+
     index.close()
   })
 })
