@@ -42,6 +42,24 @@ function contentType(path: string): string {
   return MIME[ext] ?? "application/octet-stream"
 }
 
+const CORS_HEADERS: Record<string, string> = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+  "access-control-allow-headers": "content-type, authorization",
+}
+
+function withCors(res: Response): Response {
+  const headers = new Headers(res.headers)
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    if (!headers.has(k)) headers.set(k, v)
+  }
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  })
+}
+
 async function serveStatic(distRoot: string, pathname: string): Promise<Response | null> {
   const safe = pathname === "/" ? "/index.html" : pathname
   if (safe.includes("..")) return new Response("bad path", { status: 400 })
@@ -121,7 +139,64 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     return null
   }
 
+  async function finalizeIngest(opts: {
+    item: ReferenceItem
+    analyze?: boolean
+    model?: string
+    boardId?: string
+    note?: string
+  }) {
+    let finalItem = opts.item
+    let analysisError: string | undefined
+
+    if (opts.analyze) {
+      try {
+        const img = await resolveImageBase64(finalItem.id)
+        if (img) {
+          const meta = await vision.analyzeBase64({
+            imageBase64: img.base64,
+            model: opts.model,
+            paletteHint: img.palette,
+          })
+          index.setMeta(finalItem.id, meta)
+          finalItem = {
+            ...finalItem,
+            meta,
+            tags: [...new Set([...finalItem.tags, ...meta.tags])],
+          }
+        }
+      } catch (err) {
+        analysisError = err instanceof Error ? err.message : "analysis failed"
+      }
+    }
+
+    const graph = await store.upsertVisualReference(finalItem)
+    let pinnedBoardId: string | undefined
+    if (opts.boardId) {
+      const board = await store.pinItemToBoard(opts.boardId, finalItem, opts.note ?? "")
+      pinnedBoardId = board.id
+    }
+
+    return {
+      ok: true,
+      item: finalItem,
+      palette: finalItem.palette,
+      meta: finalItem.meta,
+      graphSynced: graph.synced,
+      graphEntityId: graph.entityId,
+      pinnedBoardId,
+      analysisError,
+    }
+  }
+
   return async function handleRequest(req: Request): Promise<Response> {
+    if (req.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: CORS_HEADERS })
+    }
+    return withCors(await routeRequest(req))
+  }
+
+  async function routeRequest(req: Request): Promise<Response> {
     const url = new URL(req.url)
 
     if (url.pathname === "/health") {
@@ -251,11 +326,19 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       const ctype = req.headers.get("content-type") ?? ""
       await mkdir(uploadRoot, { recursive: true })
 
-      // Support JSON { url, title } OR multipart/form-data file upload
+      // Support JSON { url, title, pageUrl, analyze, model, boardId } OR multipart/form-data
       if (ctype.includes("application/json")) {
-        let body: { url?: string; title?: string }
+        let body: {
+          url?: string
+          title?: string
+          pageUrl?: string
+          analyze?: boolean
+          model?: string
+          boardId?: string
+          note?: string
+        }
         try {
-          body = (await req.json()) as { url?: string; title?: string }
+          body = (await req.json()) as typeof body
         } catch {
           return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
         }
@@ -264,7 +347,11 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           return Response.json({ ok: false, error: "valid http(s) url required" }, { status: 400 })
         }
         try {
-          const res = await fetch(rawUrl, { signal: AbortSignal.timeout(8000) })
+          const fetchHeaders: Record<string, string> = {}
+          if (body.pageUrl && /^https?:\/\//i.test(body.pageUrl)) {
+            fetchHeaders.referer = body.pageUrl
+          }
+          const res = await fetch(rawUrl, { headers: fetchHeaders, signal: AbortSignal.timeout(8000) })
           if (!res.ok) return Response.json({ ok: false, error: `fetch failed (${res.status})` }, { status: 502 })
           const bytes = new Uint8Array(await res.arrayBuffer())
           const hash = createHash("sha256").update(rawUrl).digest("hex").slice(0, 16)
@@ -276,9 +363,19 @@ export function createRequestHandler(deps: ServerDeps = {}) {
             source: "url",
             filePath: dest,
             title: body.title?.trim() || basename(new URL(rawUrl).pathname) || "Imported Image",
+            sourceUrl: rawUrl,
+            pageUrl: body.pageUrl?.trim() || undefined,
           })
           if (!item) return Response.json({ ok: false, error: "could not decode image" }, { status: 422 })
-          return Response.json({ ok: true, item: { ...item, sourceUrl: rawUrl } })
+          return Response.json(
+            await finalizeIngest({
+              item,
+              analyze: Boolean(body.analyze),
+              model: body.model,
+              boardId: body.boardId,
+              note: body.note,
+            }),
+          )
         } catch (err) {
           return Response.json(
             { ok: false, error: err instanceof Error ? err.message : "download failed" },
@@ -298,14 +395,28 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         const ext = extname(file.name) || ".png"
         const dest = join(uploadRoot, `${hash}${ext}`)
         await writeFile(dest, bytes)
+        const sourceUrl = typeof form.get("sourceUrl") === "string" ? String(form.get("sourceUrl")).trim() : undefined
+        const pageUrl = typeof form.get("pageUrl") === "string" ? String(form.get("pageUrl")).trim() : undefined
+        const title =
+          typeof form.get("title") === "string" && String(form.get("title")).trim()
+            ? String(form.get("title")).trim()
+            : file.name || `upload-${hash}`
+        const analyze = form.get("analyze") === "true" || form.get("analyze") === "1"
+        const model = typeof form.get("model") === "string" ? String(form.get("model")).trim() || undefined : undefined
+        const boardId =
+          typeof form.get("boardId") === "string" ? String(form.get("boardId")).trim() || undefined : undefined
+        const note = typeof form.get("note") === "string" ? String(form.get("note")) : undefined
+
         const item = await index.indexLocalFile({
           id: `upload:${hash}`,
           source: "upload",
           filePath: dest,
-          title: file.name || `upload-${hash}`,
+          title,
+          sourceUrl: sourceUrl || undefined,
+          pageUrl: pageUrl || undefined,
         })
         if (!item) return Response.json({ ok: false, error: "unsupported image format" }, { status: 422 })
-        return Response.json({ ok: true, item })
+        return Response.json(await finalizeIngest({ item, analyze, model, boardId, note }))
       }
 
       return Response.json({ ok: false, error: "unsupported content-type" }, { status: 415 })

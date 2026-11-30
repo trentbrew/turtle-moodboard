@@ -27,6 +27,8 @@ export interface IndexedImageRow {
   clip_f32: Uint8Array | null
   tags_json: string
   meta_json: string | null
+  source_url: string | null
+  page_url: string | null
   thumb_path: string | null
   indexed_at: string
 }
@@ -140,6 +142,8 @@ export class VisualIndex {
         clip_f32 BLOB,
         tags_json TEXT NOT NULL DEFAULT '[]',
         meta_json TEXT,
+        source_url TEXT,
+        page_url TEXT,
         thumb_path TEXT,
         indexed_at TEXT NOT NULL
       );
@@ -147,10 +151,17 @@ export class VisualIndex {
       CREATE INDEX IF NOT EXISTS idx_images_mtime ON images(mtime DESC);
     `)
 
-    // Safe migration for existing SQLite databases created prior to meta_json
+    // Safe migrations for existing SQLite databases
     const cols = this.db.query("PRAGMA table_info(images)").all() as Array<{ name: string }>
-    if (!cols.some((c) => c.name === "meta_json")) {
+    const colNames = new Set(cols.map((c) => c.name))
+    if (!colNames.has("meta_json")) {
       this.db.run("ALTER TABLE images ADD COLUMN meta_json TEXT;")
+    }
+    if (!colNames.has("source_url")) {
+      this.db.run("ALTER TABLE images ADD COLUMN source_url TEXT;")
+    }
+    if (!colNames.has("page_url")) {
+      this.db.run("ALTER TABLE images ADD COLUMN page_url TEXT;")
     }
   }
 
@@ -177,10 +188,17 @@ export class VisualIndex {
     }
   }
 
-  upsertRow(row: Omit<IndexedImageRow, "indexed_at" | "meta_json"> & { meta_json?: string | null; indexed_at?: string }): void {
+  upsertRow(
+    row: Omit<IndexedImageRow, "indexed_at" | "meta_json" | "source_url" | "page_url"> & {
+      meta_json?: string | null
+      source_url?: string | null
+      page_url?: string | null
+      indexed_at?: string
+    },
+  ): void {
     const stmt = this.db.query(`
-      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, meta_json, thumb_path, indexed_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, meta_json, source_url, page_url, thumb_path, indexed_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
       ON CONFLICT(id) DO UPDATE SET
         source = excluded.source,
         path_or_url = excluded.path_or_url,
@@ -193,6 +211,8 @@ export class VisualIndex {
         clip_f32 = COALESCE(excluded.clip_f32, images.clip_f32),
         tags_json = excluded.tags_json,
         meta_json = COALESCE(excluded.meta_json, images.meta_json),
+        source_url = COALESCE(excluded.source_url, images.source_url),
+        page_url = COALESCE(excluded.page_url, images.page_url),
         thumb_path = excluded.thumb_path,
         indexed_at = excluded.indexed_at
     `)
@@ -209,6 +229,8 @@ export class VisualIndex {
       row.clip_f32,
       row.tags_json,
       row.meta_json ?? null,
+      row.source_url ?? null,
+      row.page_url ?? null,
       row.thumb_path,
       row.indexed_at ?? new Date().toISOString(),
     )
@@ -255,7 +277,8 @@ export class VisualIndex {
       title: row.title,
       thumbUrl: row.thumb_path ? `/api/thumb?id=${encodeURIComponent(row.id)}` : isRemote ? row.path_or_url : `/api/thumb?id=${encodeURIComponent(row.id)}`,
       imageUrl: isRemote ? row.path_or_url : `/api/raw?id=${encodeURIComponent(row.id)}`,
-      sourceUrl: isRemote ? row.path_or_url : undefined,
+      sourceUrl: row.source_url ?? (isRemote ? row.path_or_url : undefined),
+      pageUrl: row.page_url ?? undefined,
       path: isRemote ? undefined : row.path_or_url,
       width: row.width || undefined,
       height: row.height || undefined,
@@ -274,6 +297,8 @@ export class VisualIndex {
     title?: string
     mtime?: number
     tags?: string[]
+    sourceUrl?: string
+    pageUrl?: string
   }): Promise<ReferenceItem | null> {
     if (!existsSync(opts.filePath)) return null
     const thumbPath = join(this.thumbsRoot, `${hashId(opts.id)}.webp`)
@@ -298,6 +323,8 @@ export class VisualIndex {
       hist_f32: float32ToBytes(sig.vector),
       clip_f32: null,
       tags_json: JSON.stringify(tags),
+      source_url: opts.sourceUrl ?? null,
+      page_url: opts.pageUrl ?? null,
       thumb_path: thumbPath,
     })
 

@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Turtle Moodboard Clipper</title>
+    <style>
+      body {
+        margin: 0;
+        width: 340px;
+        background: #0f1013;
+        color: #f2f3f5;
+        font: 13px/1.45 Inter, system-ui, sans-serif;
+        padding: 12px;
+        box-sizing: border-box;
+      }
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 10px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 700;
+      }
+      .status {
+        font-family: ui-monospace, monospace;
+        font-size: 11px;
+        color: #8b929e;
+      }
+      .status.ok {
+        color: #86efac;
+      }
+      .status.err {
+        color: #fca5a5;
+      }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-bottom: 10px;
+        font-size: 11px;
+        color: #8b929e;
+      }
+      select {
+        background: #17191e;
+        color: #f2f3f5;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 7px;
+        padding: 6px 8px;
+        font-size: 12px;
+      }
+      .toggle {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 12px;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .btn-row {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      button {
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        background: #1a1d24;
+        color: #f2f3f5;
+      }
+      button.primary {
+        background: #f2f3f5;
+        color: #0b0c0e;
+        border-color: transparent;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
+        max-height: 240px;
+        overflow-y: auto;
+        margin-top: 8px;
+      }
+      .thumb {
+        padding: 0;
+        aspect-ratio: 1;
+        overflow: hidden;
+        border-radius: 6px;
+        position: relative;
+      }
+      .thumb img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+      }
+      .foot {
+        margin-top: 10px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: #8b929e;
+      }
+      a {
+        color: #93c5fd;
+        text-decoration: none;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>◎ Turtle Moodboard</h1>
+      <span id="status" class="status">checking...</span>
+    </header>
+
+    <label class="field">
+      <span>Target Moodboard (auto-pins clips)</span>
+      <select id="boardSelect">
+        <option value="">Graph only (VisualReference)</option>
+      </select>
+    </label>
+
+    <label class="toggle">
+      <input type="checkbox" id="analyzeToggle" />
+      <span>Analyze synaesthetics & mood on clip (Ollama)</span>
+    </label>
+
+    <div class="btn-row">
+      <button id="pickerBtn" class="primary">Hover Picker (Alt+Shift+M)</button>
+      <button id="scanBtn">Scan Page Images</button>
+    </div>
+
+    <div id="scanGrid" class="grid" hidden></div>
+
+    <div class="foot">
+      <span id="hint">Right-click any image to clip</span>
+      <a href="http://127.0.0.1:19557/" target="_blank" rel="noreferrer">Open Studio ↗</a>
+    </div>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>

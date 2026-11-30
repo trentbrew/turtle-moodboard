@@ -11,6 +11,15 @@ A **Same Energy**-inspired visual search, moodboard curation, and palette-extrac
 - **Palette ↔ Moodboard Bridge**: Search references matching any hex list or `turtle-palette` / `coolors.co` URL (`?palette=...`), or extract a 5-color palette from any image/board and send it straight to `turtle-palette` (`http://127.0.0.1:19556/#...`).
 - **External Discovery & Direct Input**: Public **Are.na** v2 search & channel browser, **Same Energy** search adapter, drag-and-drop image upload, `Ctrl+V` clipboard image paste, and URL import.
 - **Trellis Hub Curation**: Pin references with notes and tags into `Moodboard` entities synced to Trellis Hub (`:4310`, with local JSON fallback) and link directly to `StyleGuide` entities.
+- **Chrome Extension (`extension/`)**: Right-click any image, use the hover-to-clip picker (`Alt+Shift+M`), or scan page images to download, extract OKLCH swatches, ingest a `VisualReference` into Trellis Hub, and optionally run on-the-fly Ollama synaesthetic analysis.
+
+## Chrome Extension
+
+Load `extension/` in Chrome (`chrome://extensions` → Developer mode → **Load unpacked**) or register it with Omarchy/Chromium:
+
+```bash
+turtle moodboard install-extension
+```
 
 ## Development
 

@@ -48,6 +48,7 @@ export interface ReferenceItem {
   thumbUrl: string
   imageUrl: string
   sourceUrl?: string
+  pageUrl?: string
   author?: string
   path?: string
   width?: number

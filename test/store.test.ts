@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { MoodboardStore } from "../src/lib/trellis-store"
 import type { MoodboardDoc } from "../src/lib/types"
+import { VisionAnalyzer } from "../src/lib/vision-analyzer"
 import { VisualIndex } from "../src/lib/visual-index"
 import { createRequestHandler } from "../src/server"
 
@@ -120,6 +121,127 @@ describe("MoodboardStore and HTTP server", () => {
     const listBody = (await listRes.json()) as { ok: boolean; hubConnected: boolean; docs: MoodboardDoc[] }
     expect(listBody.hubConnected).toBe(true)
     expect(listBody.docs).toHaveLength(1)
+
+    index.close()
+  })
+
+  test("handles CORS preflight and multipart clip ingestion into Trellis VisualReference + Moodboard", async () => {
+    const dir = makeTempDir()
+    const entities = new Map<string, { id: string; type: string; attributes: Record<string, unknown> }>()
+    const fakeHubFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      if (url.pathname === "/entities" && method === "GET") {
+        const type = url.searchParams.get("type")
+        return Response.json({ entities: [...entities.values()].filter((e) => !type || e.type === type) })
+      }
+      if (url.pathname.startsWith("/entities/") && method === "PUT") {
+        const id = decodeURIComponent(url.pathname.slice("/entities/".length))
+        const existing = entities.get(id)
+        if (!existing) return new Response("not found", { status: 404 })
+        existing.attributes = { ...existing.attributes, ...JSON.parse(String(init?.body ?? "{}")) }
+        return Response.json(existing)
+      }
+      if (url.pathname === "/entities" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id: string
+          type: string
+          attributes: Record<string, unknown>
+        }
+        entities.set(body.id, body)
+        return Response.json(body, { status: 201 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const fakeVisionFetch = (async (input: string | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/api/tags") {
+        return Response.json({ models: [{ name: "moondream:latest", size: 1.7 * 1024 ** 3 }] })
+      }
+      if (url.pathname === "/api/ps") return Response.json({ models: [] })
+      if (url.pathname === "/api/chat") {
+        return Response.json({
+          message: {
+            content: JSON.stringify({
+              description: "Clipped teal study.",
+              mood: "serene focus",
+              feeling: "calm clarity",
+              textures: ["smooth matte"],
+              lighting: "even studio",
+              synaesthesia: {
+                keySignature: "A minor",
+                tempo: "80 BPM",
+                sonicProfile: "warm sine pad",
+                temperature: "cool",
+                tactileWeight: "light",
+                season: "spring",
+              },
+              tags: ["teal", "clip"],
+            }),
+          },
+        })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const store = new MoodboardStore({
+      storePath: join(dir, "boards.json"),
+      hub: { url: "http://127.0.0.1:4310" },
+      fetchImpl: fakeHubFetch,
+    })
+    const index = new VisualIndex({
+      dbPath: join(dir, "index.sqlite"),
+      thumbsRoot: join(dir, "thumbs"),
+      uploadsRoot: join(dir, "uploads"),
+    })
+    const vision = new VisionAnalyzer({ fetchImpl: fakeVisionFetch })
+
+    const handler = createRequestHandler({
+      index,
+      store,
+      vision,
+      uploadsRoot: join(dir, "uploads"),
+      adapters: [],
+    })
+
+    const preflight = await handler(new Request("http://127.0.0.1:19557/api/uploads", { method: "OPTIONS" }))
+    expect(preflight.status).toBe(204)
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("*")
+
+    // Generate a real 24x24 PNG via ImageMagick for multipart upload
+    const pngPath = join(dir, "sample.png")
+    const proc = Bun.spawn(["magick", "-size", "24x24", "xc:#2A9D8F", pngPath])
+    await proc.exited
+    const pngBytes = await Bun.file(pngPath).arrayBuffer()
+
+    const form = new FormData()
+    form.append("file", new File([pngBytes], "teal-clip.png", { type: "image/png" }))
+    form.append("sourceUrl", "https://example.com/teal-clip.png")
+    form.append("pageUrl", "https://example.com/gallery")
+    form.append("analyze", "true")
+    form.append("boardId", "moodboard:clipped-inbox")
+
+    const upRes = await handler(
+      new Request("http://127.0.0.1:19557/api/uploads", { method: "POST", body: form }),
+    )
+    expect(upRes.headers.get("access-control-allow-origin")).toBe("*")
+    const upBody = (await upRes.json()) as {
+      ok: boolean
+      palette: string[]
+      meta?: { synaesthesia?: { keySignature?: string } }
+      graphSynced: boolean
+      graphEntityId: string
+      pinnedBoardId?: string
+    }
+
+    expect(upBody.ok).toBe(true)
+    expect(upBody.palette).toContain("#2A9D8F")
+    expect(upBody.meta?.synaesthesia?.keySignature).toBe("A minor")
+    expect(upBody.graphSynced).toBe(true)
+    expect(upBody.pinnedBoardId).toBe("moodboard:clipped-inbox")
+    expect(entities.get(upBody.graphEntityId)?.type).toBe("VisualReference")
+    expect(entities.get("moodboard:clipped-inbox")?.type).toBe("Moodboard")
 
     index.close()
   })

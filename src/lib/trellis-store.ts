@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { boardsFile } from "../paths"
 import { synthesizeBoardPalette } from "./color-signature"
-import type { MoodboardDoc, StyleGuideSummary } from "./types"
+import type { MoodboardDoc, PinnedReference, ReferenceItem, StyleGuideSummary } from "./types"
 
 export interface HubTarget {
   url: string
@@ -162,7 +162,6 @@ export class MoodboardStore {
 
     if (!this.hub) return { doc, source: "local" }
 
-    const base = this.hub.url.replace(/\/$/, "")
     const attrs = {
       name: doc.name,
       direction: doc.direction,
@@ -174,33 +173,85 @@ export class MoodboardStore {
       archived: false,
     }
 
+    const res = await this.upsertEntity(doc.id, "Moodboard", attrs)
+    return res.ok ? { doc, source: "trellis-hub" } : { doc, source: "local", hubError: res.error }
+  }
+
+  private async upsertEntity(
+    id: string,
+    type: string,
+    attrs: Record<string, unknown>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.hub) return { ok: false, error: "hub not configured" }
+    const base = this.hub.url.replace(/\/$/, "")
     try {
-      const put = await this.fetchImpl(`${base}/entities/${encodeURIComponent(doc.id)}`, {
+      const put = await this.fetchImpl(`${base}/entities/${encodeURIComponent(id)}`, {
         method: "PUT",
         headers: hubHeaders(this.hub),
         body: JSON.stringify(attrs),
         signal: AbortSignal.timeout(2000),
       })
-      if (put.ok) return { doc, source: "trellis-hub" }
-
+      if (put.ok) return { ok: true }
       if (put.status === 404) {
         const post = await this.fetchImpl(`${base}/entities`, {
           method: "POST",
           headers: hubHeaders(this.hub),
-          body: JSON.stringify({ id: doc.id, type: "Moodboard", attributes: attrs }),
+          body: JSON.stringify({ id, type, attributes: attrs }),
           signal: AbortSignal.timeout(2000),
         })
-        if (post.ok) return { doc, source: "trellis-hub" }
-        return { doc, source: "local", hubError: `hub POST ${post.status}` }
+        if (post.ok) return { ok: true }
+        return { ok: false, error: `hub POST ${post.status}` }
       }
-      return { doc, source: "local", hubError: `hub PUT ${put.status}` }
+      return { ok: false, error: `hub PUT ${put.status}` }
     } catch (err) {
-      return {
-        doc,
-        source: "local",
-        hubError: err instanceof Error ? err.message : "hub unreachable",
-      }
+      return { ok: false, error: err instanceof Error ? err.message : "hub unreachable" }
     }
+  }
+
+  /** Upsert an ingested browser/upload visual reference into Trellis Hub as a VisualReference node. */
+  async upsertVisualReference(item: ReferenceItem): Promise<{ synced: boolean; entityId: string; error?: string }> {
+    const suffix = item.id.replace(/^(upload|url|file):/, "").replace(/[^a-zA-Z0-9:_-]+/g, "-")
+    const entityId = `ref:${suffix}`
+    const attrs: Record<string, unknown> = {
+      refId: item.id,
+      title: item.title,
+      source: item.source,
+      localPath: item.path ?? null,
+      sourceUrl: item.sourceUrl ?? null,
+      pageUrl: item.pageUrl ?? null,
+      width: item.width ?? null,
+      height: item.height ?? null,
+      palette: item.palette,
+      tags: item.tags,
+      meta: item.meta ?? null,
+      updatedAt: new Date().toISOString(),
+    }
+    const res = await this.upsertEntity(entityId, "VisualReference", attrs)
+    return { synced: res.ok, entityId, error: res.error }
+  }
+
+  /** Pin an ingested item onto a Moodboard (creating it if needed) and sync. */
+  async pinItemToBoard(boardId: string, item: ReferenceItem, note = ""): Promise<MoodboardDoc> {
+    const normId = normalizeBoardId(boardId)
+    const { docs } = await this.listBoards()
+    const existing = docs.find((b) => b.id === normId)
+    const base: MoodboardDoc = existing ?? {
+      id: normId,
+      name: normId.replace(/^moodboard:/, "").replace(/-/g, " "),
+      direction: "",
+      tags: [],
+      items: [],
+      boardPalette: [],
+      updatedAt: new Date().toISOString(),
+    }
+    const nextPinned: PinnedReference = {
+      ...item,
+      note,
+      pinnedAt: new Date().toISOString(),
+    }
+    const nextItems = [nextPinned, ...base.items.filter((i) => i.id !== item.id)]
+    const saved = await this.saveBoard({ ...base, items: nextItems })
+    return saved.doc
   }
 
   async removeBoard(id: string): Promise<{ ok: boolean; source: StorageSource }> {
