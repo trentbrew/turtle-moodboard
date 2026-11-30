@@ -89,7 +89,7 @@ describe("VisionAnalyzer resource guardrails", () => {
       return new Response("not found", { status: 404 })
     }) as typeof fetch
 
-    const analyzer = new VisionAnalyzer({ fetchImpl: fakeFetch })
+    const analyzer = new VisionAnalyzer({ fetchImpl: fakeFetch, env: {} })
 
     // Refuses when free RAM is below safety floor
     await expect(
@@ -112,6 +112,60 @@ describe("VisionAnalyzer resource guardrails", () => {
 
     await analyzer.unloadModel("gemma4:latest")
     expect((capturedUnloadBody as any).keep_alive).toBe(0)
+  })
+
+  test("prefers cloud Gemini Flash when GEMINI_API_KEY is present and sends responseSchema", async () => {
+    let calledUrl = ""
+    const fakeFetch = (async (input: string | URL) => {
+      calledUrl = String(input)
+      if (calledUrl.includes("generativelanguage.googleapis.com")) {
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      description: "Sun-bleached film still.",
+                      mood: "warm nostalgia",
+                      feeling: "open air",
+                      textures: ["35mm grain"],
+                      lighting: "golden hour",
+                      synaesthesia: {
+                        keySignature: "D major",
+                        tempo: "92 BPM",
+                        sonicProfile: "acoustic guitar, tape chorus",
+                        temperature: "warm",
+                        tactileWeight: "light",
+                        season: "late summer",
+                      },
+                      tags: ["film", "golden"],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const analyzer = new VisionAnalyzer({
+      fetchImpl: fakeFetch,
+      env: { GEMINI_API_KEY: "gem-key" },
+    })
+
+    expect(await analyzer.resolveProvider()).toBe("gemini")
+    const meta = await analyzer.analyzeVideoGrid({
+      gridBase64: "AAAA",
+      title: "Summer Tape",
+      durationSec: 45,
+      colorScript: ["#F4F1EA", "#E76F51"],
+    })
+    expect(calledUrl).toContain("gemini-2.5-flash:generateContent")
+    expect(meta.synaesthesia.keySignature).toBe("D major")
+    expect(meta.model).toBe("gemini-2.5-flash")
   })
 })
 

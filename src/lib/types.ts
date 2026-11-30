@@ -1,4 +1,14 @@
-export type ReferenceSource = "local" | "upload" | "url" | "arena" | "same-energy"
+export type ReferenceSource = "local" | "upload" | "url" | "arena" | "same-energy" | "pinterest" | "video"
+
+export type VisionProviderId = "gemini" | "openai" | "anthropic" | "ollama"
+
+export interface VisionProviderInfo {
+  id: VisionProviderId
+  label: string
+  available: boolean
+  defaultModel: string
+  kind: "cloud" | "local"
+}
 
 export interface SynaestheticMeta {
   description: string
@@ -29,6 +39,8 @@ export interface OllamaModelInfo {
 }
 
 export interface VisionStatus {
+  provider: VisionProviderId
+  providers: VisionProviderInfo[]
   ollamaReachable: boolean
   availableMemMb: number | null
   models: OllamaModelInfo[]
@@ -39,6 +51,32 @@ export interface VisionStatus {
   batchDone: number
   batchTotal: number
   lastError: string | null
+}
+
+export interface VideoKeyframe {
+  frameId: string
+  timestampSec: number
+  thumbUrl: string
+  palette: string[]
+}
+
+export interface VideoReference {
+  id: string
+  title: string
+  channel?: string
+  durationSec: number
+  width?: number
+  height?: number
+  sourceUrl: string
+  localPath: string
+  posterUrl: string
+  sheetUrl: string
+  keyframes: VideoKeyframe[]
+  colorScript: string[]
+  transcriptExcerpt?: string
+  tags: string[]
+  meta?: SynaestheticMeta
+  createdAt: string
 }
 
 export interface ReferenceItem {
@@ -56,6 +94,8 @@ export interface ReferenceItem {
   palette: string[]
   tags: string[]
   meta?: SynaestheticMeta
+  videoId?: string
+  timestampSec?: number
   score?: number
   similarityReason?: string
 }

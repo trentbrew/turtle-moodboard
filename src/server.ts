@@ -2,14 +2,16 @@ import { createHash } from "node:crypto"
 import { existsSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { basename, extname, join } from "node:path"
-import { normalizeHex } from "./lib/color-signature"
+import { normalizeHex, synthesizeBoardPalette } from "./lib/color-signature"
 import { ArenaAdapter } from "./lib/sources/arena"
+import { parsePinterestBoardUrl, PinterestAdapter } from "./lib/sources/pinterest"
 import { SameEnergyAdapter } from "./lib/sources/same-energy"
 import type { VisualSourceAdapter } from "./lib/sources/types"
-import { MoodboardStore } from "./lib/trellis-store"
-import type { MoodboardDoc, ReferenceItem, ReferenceSource, VisionStatus } from "./lib/types"
+import { MoodboardStore, normalizeBoardId, slugifyMoodboardId } from "./lib/trellis-store"
+import type { MoodboardDoc, PinnedReference, ReferenceItem, ReferenceSource, VisionProviderId, VisionStatus } from "./lib/types"
+import { ingestVideo } from "./lib/video-ingest"
 import { imageFileToJpegBase64, readAvailableMemMb, VisionAnalyzer } from "./lib/vision-analyzer"
-import { VisualIndex } from "./lib/visual-index"
+import { type IndexedImageRow, VisualIndex } from "./lib/visual-index"
 import {
   API_VERSION,
   DEFAULT_PORT,
@@ -75,16 +77,20 @@ export interface ServerDeps {
   store?: MoodboardStore
   vision?: VisionAnalyzer
   adapters?: VisualSourceAdapter[]
+  pinterest?: PinterestAdapter
+  fetchImpl?: typeof fetch
   distRoot?: string
   uploadsRoot?: string
   port?: number
 }
 
 export function createRequestHandler(deps: ServerDeps = {}) {
+  const fetchImpl = deps.fetchImpl ?? fetch
   const index = deps.index ?? new VisualIndex()
   const store = deps.store ?? new MoodboardStore()
   const vision = deps.vision ?? new VisionAnalyzer()
-  const adapters = deps.adapters ?? [new ArenaAdapter(), new SameEnergyAdapter()]
+  const pinterest = deps.pinterest ?? new PinterestAdapter(fetchImpl)
+  const adapters = deps.adapters ?? [new ArenaAdapter(fetchImpl), new SameEnergyAdapter(fetchImpl), pinterest]
   const distRoot = deps.distRoot ?? distDir()
   const uploadRoot = deps.uploadsRoot ?? uploadsDir()
   const serverPort = deps.port ?? port
@@ -97,7 +103,10 @@ export function createRequestHandler(deps: ServerDeps = {}) {
 
   async function buildVisionStatus(): Promise<VisionStatus> {
     const ollama = await vision.inspectOllama()
+    const { providers, defaultProvider } = vision.listProviders(ollama.reachable)
     return {
+      provider: defaultProvider,
+      providers,
       ollamaReachable: ollama.reachable,
       availableMemMb: readAvailableMemMb(),
       models: ollama.models,
@@ -142,6 +151,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
   async function finalizeIngest(opts: {
     item: ReferenceItem
     analyze?: boolean
+    provider?: VisionProviderId
     model?: string
     boardId?: string
     note?: string
@@ -155,6 +165,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         if (img) {
           const meta = await vision.analyzeBase64({
             imageBase64: img.base64,
+            provider: opts.provider,
             model: opts.model,
             paletteHint: img.palette,
           })
@@ -186,6 +197,222 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       graphEntityId: graph.entityId,
       pinnedBoardId,
       analysisError,
+    }
+  }
+
+  async function runVisionBatchRows(
+    rows: IndexedImageRow[],
+    model?: string,
+    targetBoardId?: string,
+    provider?: VisionProviderId,
+  ): Promise<void> {
+    if (rows.length === 0 || batchRunning) return
+    batchRunning = true
+    batchCancel = false
+    batchDone = 0
+    batchTotal = rows.length
+    visionLastError = null
+
+    try {
+      for (const row of rows) {
+        if (batchCancel) break
+        const img = await resolveImageBase64(row.id)
+        if (!img) {
+          batchDone++
+          continue
+        }
+        const meta = await vision.analyzeBase64({
+          imageBase64: img.base64,
+          provider,
+          model,
+          paletteHint: img.palette,
+        })
+        index.setMeta(row.id, meta)
+        const updatedRow = index.getById(row.id)
+        if (updatedRow) {
+          await store.upsertVisualReference(index.rowToReferenceItem(updatedRow))
+        }
+        await store.updateItemMetaOnBoards(row.id, meta, targetBoardId)
+        batchDone++
+      }
+    } catch (err) {
+      visionLastError = err instanceof Error ? err.message : "batch paused"
+    } finally {
+      batchRunning = false
+    }
+  }
+
+  async function importPinterestBoard(opts: {
+    url: string
+    boardId?: string
+    boardName?: string
+    analyze?: boolean
+    model?: string
+    waitForVision?: boolean
+    maxPins?: number
+  }) {
+    const boardData = await pinterest.fetchBoard(opts.url)
+    const maxPins = Math.min(300, Math.max(1, opts.maxPins ?? 200))
+    const pins = boardData.pins.slice(0, maxPins)
+    await mkdir(uploadRoot, { recursive: true })
+
+    const indexedItems: Array<{ item: ReferenceItem; note: string; author?: string }> = []
+    const failures: Array<{ pinId: string; error: string }> = []
+    const concurrency = 6
+    let cursor = 0
+
+    const workers = Array.from({ length: Math.min(concurrency, Math.max(1, pins.length)) }, async () => {
+      while (cursor < pins.length) {
+        const pin = pins[cursor++]!
+        try {
+          const res = await fetchImpl(pin.imageUrl, {
+            headers: { referer: boardData.board.url },
+            signal: AbortSignal.timeout(12000),
+          })
+          if (!res.ok) {
+            failures.push({ pinId: pin.id, error: `HTTP ${res.status}` })
+            continue
+          }
+          const bytes = new Uint8Array(await res.arrayBuffer())
+          const hash = createHash("sha256").update(pin.imageUrl).digest("hex").slice(0, 16)
+          const ext = extname(new URL(pin.imageUrl).pathname) || ".jpg"
+          const dest = join(uploadRoot, `pin-${hash}${ext}`)
+          await writeFile(dest, bytes)
+
+          const item = await index.indexLocalFile({
+            id: `pinterest:${pin.id}`,
+            source: "pinterest",
+            filePath: dest,
+            title: pin.title,
+            tags: pin.tags,
+            sourceUrl: pin.sourceLink || pin.imageUrl,
+            pageUrl: pin.pinUrl,
+          })
+          if (!item) {
+            failures.push({ pinId: pin.id, error: "could not decode image" })
+            continue
+          }
+          const enriched: ReferenceItem = {
+            ...item,
+            author: pin.pinner,
+          }
+          const noteParts = [pin.description, pin.altText && pin.altText !== pin.description ? pin.altText : ""]
+            .filter(Boolean)
+          indexedItems.push({
+            item: enriched,
+            note: noteParts.join(" — "),
+            author: pin.pinner,
+          })
+        } catch (err) {
+          failures.push({
+            pinId: pin.id,
+            error: err instanceof Error ? err.message : "download failed",
+          })
+        }
+      }
+    })
+    await Promise.all(workers)
+
+    let graphSyncedCount = 0
+    for (const entry of indexedItems) {
+      const graph = await store.upsertVisualReference(entry.item)
+      if (graph.synced) graphSyncedCount++
+    }
+
+    const boardId = opts.boardId?.trim()
+      ? normalizeBoardId(opts.boardId)
+      : slugifyMoodboardId(opts.boardName?.trim() || boardData.board.name)
+    const { docs } = await store.listBoards()
+    const existing = docs.find((b) => b.id === boardId)
+    const nowIso = new Date().toISOString()
+
+    const incomingPinned: PinnedReference[] = indexedItems.map(({ item, note }) => ({
+      ...item,
+      note,
+      pinnedAt: nowIso,
+    }))
+    const incomingIds = new Set(incomingPinned.map((p) => p.id))
+    const mergedPinned = [
+      ...incomingPinned,
+      ...(existing?.items ?? []).filter((p) => !incomingIds.has(p.id)),
+    ]
+
+    const boardName = opts.boardName?.trim() || existing?.name || boardData.board.name
+    const direction =
+      existing?.direction ||
+      boardData.board.description ||
+      `Imported from Pinterest (${boardData.board.url})`
+    const boardTags = [
+      ...new Set([
+        ...(existing?.tags ?? []),
+        "pinterest",
+        boardData.board.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, ""),
+      ].filter(Boolean)),
+    ]
+
+    const saved = await store.saveBoard({
+      id: boardId,
+      name: boardName,
+      direction,
+      tags: boardTags,
+      linkedStyleGuideId: existing?.linkedStyleGuideId,
+      items: mergedPinned,
+      boardPalette: synthesizeBoardPalette(mergedPinned.map((i) => i.palette), 5),
+      updatedAt: nowIso,
+    })
+
+    // Automatic vision metadata generation on ingest (unless explicitly disabled)
+    let visionStarted = false
+    let visionSkippedReason: string | undefined
+    const shouldAnalyze = opts.analyze !== false
+    if (shouldAnalyze && indexedItems.length > 0) {
+      const unanalyzed = indexedItems
+        .map((e) => index.getById(e.item.id))
+        .filter((r): r is IndexedImageRow => Boolean(r && !r.meta_json))
+
+      if (unanalyzed.length === 0) {
+        visionSkippedReason = "all pins already analyzed"
+      } else if (batchRunning) {
+        visionSkippedReason = "another vision batch is already running"
+      } else {
+        const ollama = await vision.inspectOllama()
+        if (!ollama.reachable) {
+          visionSkippedReason = "Ollama not reachable"
+        } else if (!opts.model && !ollama.selectedModel) {
+          visionSkippedReason = "no vision-capable Ollama model available"
+        } else {
+          visionStarted = true
+          if (opts.waitForVision) {
+            await runVisionBatchRows(unanalyzed, opts.model, saved.doc.id)
+            const refreshed = (await store.listBoards()).docs.find((d) => d.id === saved.doc.id)
+            if (refreshed) saved.doc = refreshed
+          } else {
+            void runVisionBatchRows(unanalyzed, opts.model, saved.doc.id)
+          }
+        }
+      }
+    }
+
+    const finalItems = indexedItems.map(({ item }) => {
+      const row = index.getById(item.id)
+      return row ? { ...index.rowToReferenceItem(row), author: item.author } : item
+    })
+
+    return {
+      ok: true,
+      kind: "pinterest-board" as const,
+      pinterestBoard: boardData.board,
+      board: saved.doc,
+      storageSource: saved.source,
+      items: finalItems,
+      downloaded: indexedItems.length,
+      failed: failures.length,
+      failures,
+      boardPalette: saved.doc.boardPalette,
+      graphSyncedCount,
+      visionStarted,
+      visionSkippedReason,
+      visionStatus: await buildVisionStatus(),
     }
   }
 
@@ -248,8 +475,15 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       const warnings: string[] = []
       let total = 0
 
-      // Local + upload + URL indexed items
-      if (source === "all" || source === "local" || source === "upload" || source === "url") {
+      // Local + upload + URL + ingested Pinterest + video keyframe items
+      if (
+        source === "all" ||
+        source === "local" ||
+        source === "upload" ||
+        source === "url" ||
+        source === "pinterest" ||
+        source === "video"
+      ) {
         let semanticVec: Float32Array | null = null
         if (q.trim() && index.getStatus().semanticEmbeddings > 0) {
           const sem = await index.runSemanticWorker({ op: "embed_text", query: q.trim() })
@@ -272,11 +506,17 @@ export function createRequestHandler(deps: ServerDeps = {}) {
 
       // External visual discovery (when explicitly requested or in `all` mode with a text query)
       const wantsExternal =
-        source === "arena" || source === "same-energy" || source === "external" || (source === "all" && q.trim().length >= 2)
+        source === "arena" ||
+        source === "same-energy" ||
+        (source === "pinterest" && Boolean(parsePinterestBoardUrl(q))) ||
+        source === "external" ||
+        (source === "all" && q.trim().length >= 2)
       if (wantsExternal && q.trim()) {
-        const selected = adapters.filter(
-          (a) => source === "all" || source === "external" || a.id === source,
-        )
+        const selected = adapters.filter((a) => {
+          if (source === "pinterest") return a.id === "pinterest"
+          if (source === "all" || source === "external") return a.id !== "pinterest" || Boolean(parsePinterestBoardUrl(q))
+          return a.id === source
+        })
         const results = await Promise.all(selected.map((a) => a.search(q, Math.min(24, limit))))
         for (const res of results) {
           items.push(...res.items)
@@ -346,12 +586,29 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         if (!/^https?:\/\//i.test(rawUrl)) {
           return Response.json({ ok: false, error: "valid http(s) url required" }, { status: 400 })
         }
+        if (parsePinterestBoardUrl(rawUrl)) {
+          try {
+            return Response.json(
+              await importPinterestBoard({
+                url: rawUrl,
+                boardId: body.boardId,
+                analyze: body.analyze ?? true,
+                model: body.model,
+              }),
+            )
+          } catch (err) {
+            return Response.json(
+              { ok: false, error: err instanceof Error ? err.message : "pinterest import failed" },
+              { status: 502 },
+            )
+          }
+        }
         try {
           const fetchHeaders: Record<string, string> = {}
           if (body.pageUrl && /^https?:\/\//i.test(body.pageUrl)) {
             fetchHeaders.referer = body.pageUrl
           }
-          const res = await fetch(rawUrl, { headers: fetchHeaders, signal: AbortSignal.timeout(8000) })
+          const res = await fetchImpl(rawUrl, { headers: fetchHeaders, signal: AbortSignal.timeout(8000) })
           if (!res.ok) return Response.json({ ok: false, error: `fetch failed (${res.status})` }, { status: 502 })
           const bytes = new Uint8Array(await res.arrayBuffer())
           const hash = createHash("sha256").update(rawUrl).digest("hex").slice(0, 16)
@@ -455,6 +712,48 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       return Response.json({ ok: false, error: "id or imageUrl required" }, { status: 400 })
     }
 
+    if (url.pathname === "/api/boards/import" && req.method === "POST") {
+      let body: {
+        url?: string
+        boardId?: string
+        boardName?: string
+        analyze?: boolean
+        model?: string
+        waitForVision?: boolean
+        maxPins?: number
+      }
+      try {
+        body = (await req.json()) as typeof body
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
+      }
+      const rawUrl = (body.url ?? "").trim()
+      if (!parsePinterestBoardUrl(rawUrl)) {
+        return Response.json(
+          { ok: false, error: "valid Pinterest board URL required (https://www.pinterest.com/<user>/<board>/)" },
+          { status: 400 },
+        )
+      }
+      try {
+        return Response.json(
+          await importPinterestBoard({
+            url: rawUrl,
+            boardId: body.boardId,
+            boardName: body.boardName,
+            analyze: body.analyze ?? true,
+            model: body.model,
+            waitForVision: body.waitForVision,
+            maxPins: body.maxPins,
+          }),
+        )
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : "board import failed" },
+          { status: 502 },
+        )
+      }
+    }
+
     if (url.pathname === "/api/boards" && req.method === "GET") {
       const result = await store.listBoards()
       return Response.json({ ok: true, ...result }, { headers: { "cache-control": "no-store" } })
@@ -481,6 +780,106 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       return Response.json(deleted)
     }
 
+    if (url.pathname === "/api/videos/ingest" && req.method === "POST") {
+      let body: {
+        url?: string
+        filePath?: string
+        outDir?: string
+        frames?: number
+        analyze?: boolean
+        provider?: VisionProviderId
+        model?: string
+        boardId?: string
+      }
+      try {
+        body = (await req.json()) as typeof body
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
+      }
+      if (!body?.url && !body?.filePath) {
+        return Response.json({ ok: false, error: "url or filePath required" }, { status: 400 })
+      }
+      try {
+        const res = await ingestVideo({
+          url: body.url,
+          filePath: body.filePath,
+          outDir: body.outDir,
+          frames: body.frames,
+          analyze: Boolean(body.analyze),
+          provider: body.provider,
+          model: body.model,
+          boardId: body.boardId,
+          index,
+          store,
+          vision,
+        })
+        return Response.json({ ok: true, ...res })
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : "video ingest failed" },
+          { status: 502 },
+        )
+      }
+    }
+
+    if (url.pathname === "/api/videos" && req.method === "GET") {
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 50)))
+      return Response.json(
+        { ok: true, videos: index.listVideos(limit) },
+        { headers: { "cache-control": "no-store" } },
+      )
+    }
+
+    if (url.pathname.startsWith("/api/videos/") && req.method === "GET") {
+      const rest = url.pathname.slice("/api/videos/".length)
+      if (rest.endsWith("/sheet")) {
+        const id = decodeURIComponent(rest.slice(0, -"/sheet".length))
+        const row = index.getVideoRow(id)
+        if (!row || !existsSync(row.sheet_path)) return new Response("not found", { status: 404 })
+        return new Response(Bun.file(row.sheet_path), {
+          headers: { "content-type": contentType(row.sheet_path), "cache-control": "public, max-age=86400" },
+        })
+      }
+      const id = decodeURIComponent(rest)
+      const video = index.getVideoById(id)
+      if (!video) return Response.json({ ok: false, error: "not found" }, { status: 404 })
+      return Response.json({ ok: true, video }, { headers: { "cache-control": "no-store" } })
+    }
+
+    if (url.pathname.startsWith("/api/videos/") && url.pathname.endsWith("/analyze") && req.method === "POST") {
+      const id = decodeURIComponent(url.pathname.slice("/api/videos/".length, -"/analyze".length))
+      const row = index.getVideoRow(id)
+      if (!row) return Response.json({ ok: false, error: "video not found" }, { status: 404 })
+      let body: { provider?: VisionProviderId; model?: string } = {}
+      try {
+        body = (await req.json()) as typeof body
+      } catch {}
+      try {
+        const gridBase64 = await imageFileToJpegBase64(row.grid_path, 640)
+        if (!gridBase64) return Response.json({ ok: false, error: "missing grid image" }, { status: 404 })
+        const video = index.rowToVideoReference(row)
+        const meta = await vision.analyzeVideoGrid({
+          gridBase64,
+          title: video.title,
+          channel: video.channel,
+          durationSec: video.durationSec,
+          colorScript: video.colorScript,
+          transcriptExcerpt: video.transcriptExcerpt,
+          provider: body.provider,
+          model: body.model,
+        })
+        index.setVideoMeta(id, meta)
+        const updated = index.getVideoById(id)!
+        await store.upsertVideoReference(updated)
+        return Response.json({ ok: true, video: updated, meta, status: await buildVisionStatus() })
+      } catch (err) {
+        return Response.json(
+          { ok: false, error: err instanceof Error ? err.message : "video analysis failed" },
+          { status: 502 },
+        )
+      }
+    }
+
     if (url.pathname === "/api/styleguides" && req.method === "GET") {
       const styleguides = await store.listStyleGuides()
       return Response.json({ ok: true, styleguides }, { headers: { "cache-control": "no-store" } })
@@ -494,9 +893,9 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     }
 
     if (url.pathname === "/api/vision/analyze" && req.method === "POST") {
-      let body: { id?: string; imageUrl?: string; model?: string; force?: boolean }
+      let body: { id?: string; imageUrl?: string; provider?: VisionProviderId; model?: string; force?: boolean }
       try {
-        body = (await req.json()) as { id?: string; imageUrl?: string; model?: string; force?: boolean }
+        body = (await req.json()) as typeof body
       } catch {
         return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
       }
@@ -519,6 +918,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         visionLastError = null
         const meta = await vision.analyzeBase64({
           imageBase64: img.base64,
+          provider: body.provider,
           model: body.model,
           paletteHint: img.palette,
         })
@@ -538,43 +938,17 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         return Response.json({ ok: true, alreadyRunning: true, status: await buildVisionStatus() })
       }
       let limit = 5
+      let provider: VisionProviderId | undefined
       let model: string | undefined
       try {
-        const body = (await req.json()) as { limit?: number; model?: string }
+        const body = (await req.json()) as { limit?: number; provider?: VisionProviderId; model?: string }
         if (typeof body?.limit === "number") limit = Math.min(20, Math.max(1, Math.round(body.limit)))
+        if (typeof body?.provider === "string") provider = body.provider
         if (typeof body?.model === "string" && body.model.trim()) model = body.model.trim()
       } catch {}
 
       const rows = index.listUnanalyzedRows(limit)
-      batchRunning = true
-      batchCancel = false
-      batchDone = 0
-      batchTotal = rows.length
-      visionLastError = null
-
-      void (async () => {
-        try {
-          for (const row of rows) {
-            if (batchCancel) break
-            const img = await resolveImageBase64(row.id)
-            if (!img) {
-              batchDone++
-              continue
-            }
-            const meta = await vision.analyzeBase64({
-              imageBase64: img.base64,
-              model,
-              paletteHint: img.palette,
-            })
-            index.setMeta(row.id, meta)
-            batchDone++
-          }
-        } catch (err) {
-          visionLastError = err instanceof Error ? err.message : "batch paused"
-        } finally {
-          batchRunning = false
-        }
-      })()
+      void runVisionBatchRows(rows, model, undefined, provider)
 
       return Response.json({ ok: true, started: rows.length, status: await buildVisionStatus() })
     }

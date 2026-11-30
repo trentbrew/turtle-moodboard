@@ -1,12 +1,14 @@
 import type { ReferenceItem } from "../types"
 
+export type ExternalSource = "arena" | "same-energy" | "pinterest"
+
 export interface ExternalSearchResult {
-  source: "arena" | "same-energy"
+  source: ExternalSource
   items: ReferenceItem[]
   error?: string
 }
 
 export interface VisualSourceAdapter {
-  readonly id: "arena" | "same-energy"
+  readonly id: ExternalSource
   search(query: string, limit?: number): Promise<ExternalSearchResult>
 }

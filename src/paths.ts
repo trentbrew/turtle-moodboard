@@ -33,6 +33,14 @@ export function uploadsDir(): string {
   return join(stateDir(), "uploads")
 }
 
+export function videosWorkDir(): string {
+  return join(stateDir(), "videos")
+}
+
+export function defaultMp4Dir(): string {
+  return process.env.TURTLE_MP4_DIR || join(homedir(), "blobs", "videos")
+}
+
 export function boardsFile(): string {
   return join(stateDir(), "boards.json")
 }

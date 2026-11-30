@@ -5,6 +5,7 @@ const boardSelect = document.getElementById("boardSelect")
 const analyzeToggle = document.getElementById("analyzeToggle")
 const pickerBtn = document.getElementById("pickerBtn")
 const scanBtn = document.getElementById("scanBtn")
+const videoBtn = document.getElementById("videoBtn")
 const scanGrid = document.getElementById("scanGrid")
 const hintEl = document.getElementById("hint")
 
@@ -49,6 +50,21 @@ boardSelect.addEventListener("change", () => {
 
 pickerBtn.addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "turtle-moodboard-start-picker" })
+  window.close()
+})
+
+videoBtn.addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
+  if (!tab?.url) return
+  videoBtn.disabled = true
+  videoBtn.textContent = "Downloading & extracting..."
+  await chrome.runtime.sendMessage({
+    type: "turtle-moodboard-clip-video",
+    pageUrl: tab.url,
+    tabId: tab.id,
+    analyze: analyzeToggle.checked,
+    boardId: boardSelect.value,
+  })
   window.close()
 })
 

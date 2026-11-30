@@ -1,8 +1,14 @@
 import { existsSync, readFileSync } from "node:fs"
-import type { OllamaModelInfo, SynaestheticMeta } from "./types"
+import type { OllamaModelInfo, SynaestheticMeta, VisionProviderId, VisionProviderInfo } from "./types"
 
 const DEFAULT_OLLAMA_URL = process.env.OLLAMA_HOST || "http://127.0.0.1:11434"
 const MIN_SAFE_MEM_MB = 1200
+
+export const DEFAULT_CLOUD_MODELS: Record<Exclude<VisionProviderId, "ollama">, string> = {
+  gemini: process.env.TURTLE_MOODBOARD_GEMINI_MODEL || "gemini-2.5-flash",
+  openai: process.env.TURTLE_MOODBOARD_OPENAI_MODEL || "gpt-4o-mini",
+  anthropic: process.env.TURTLE_MOODBOARD_ANTHROPIC_MODEL || "claude-3-5-haiku-latest",
+}
 
 const VISION_NAME_PATTERNS: ReadonlyArray<{ re: RegExp; weight: number }> = [
   { re: /moondream/i, weight: 100 },
@@ -42,7 +48,7 @@ export const SYNAESTHETIC_SCHEMA = {
 } as const
 
 const ANALYSIS_PROMPT = `Analyze this visual reference for an art direction & design moodboard.
-Be concise, evocative, and concrete (no filler). Return JSON matching the schema:
+Be concise, evocative, and concrete (no filler). Return valid JSON matching the schema:
 - description: 1-2 sentences describing subject, framing, and visual character.
 - mood: 2-4 words capturing atmosphere (e.g. "quiet melancholic stillness").
 - feeling: short emotional register phrase (e.g. "grounded nostalgia, subtle tension").
@@ -71,7 +77,6 @@ export function readAvailableMemMb(procMemPath = "/proc/meminfo"): number | null
 
 export function rankVisionModel(name: string, sizeBytes: number): { score: number; warning?: string } {
   const sizeGb = sizeBytes / 1024 ** 3
-  // Never auto-select huge models (>12 GB) that would thrash swap on 15 GiB RAM
   if (sizeGb > 12) {
     return { score: -1, warning: `${sizeGb.toFixed(1)} GB — too heavy for 15 GiB RAM` }
   }
@@ -87,17 +92,32 @@ export function rankVisionModel(name: string, sizeBytes: number): { score: numbe
   return { score: 0 }
 }
 
-/** Encode a local image into a small 320px JPEG base64 string for fast low-token vision inference. */
-export async function imageFileToJpegBase64(filePath: string): Promise<string | null> {
+/** Encode a local image into a small JPEG base64 string for fast low-token vision inference. */
+export async function imageFileToJpegBase64(filePath: string, maxDim = 320): Promise<string | null> {
   if (!existsSync(filePath)) return null
   const proc = Bun.spawn(
-    ["magick", `${filePath}[0]`, "-auto-orient", "-thumbnail", "320x320>", "-quality", "82", "jpeg:-"],
+    ["magick", `${filePath}[0]`, "-auto-orient", "-thumbnail", `${maxDim}x${maxDim}>`, "-quality", "82", "jpeg:-"],
     { stdout: "pipe", stderr: "ignore" },
   )
   const bytes = new Uint8Array(await new Response(proc.stdout).arrayBuffer())
   const code = await proc.exited
   if (code !== 0 || bytes.length === 0) return null
   return Buffer.from(bytes).toString("base64")
+}
+
+function parseJsonFromText(rawText: string): unknown {
+  const clean = rawText
+    .trim()
+    .replace(/^```json\s*/i, "")
+    .replace(/^```\s*/i, "")
+    .replace(/\s*```$/i, "")
+  try {
+    return JSON.parse(clean)
+  } catch {
+    const jsonMatch = clean.match(/\{[\s\S]*\}/)
+    if (!jsonMatch) throw new Error("Vision model returned non-JSON output")
+    return JSON.parse(jsonMatch[0]!)
+  }
 }
 
 export function normalizeSynaestheticMeta(raw: unknown, model: string): SynaestheticMeta {
@@ -136,13 +156,70 @@ export function normalizeSynaestheticMeta(raw: unknown, model: string): Synaesth
   }
 }
 
+export interface VisionAnalyzerConfig {
+  baseUrl?: string
+  fetchImpl?: typeof fetch
+  env?: Record<string, string | undefined>
+}
+
 export class VisionAnalyzer {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
+  private readonly env: Record<string, string | undefined>
 
-  constructor(opts: { baseUrl?: string; fetchImpl?: typeof fetch } = {}) {
+  constructor(opts: VisionAnalyzerConfig = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_OLLAMA_URL).replace(/\/$/, "")
     this.fetchImpl = opts.fetchImpl ?? fetch
+    this.env = opts.env ?? process.env
+  }
+
+  private apiKeys() {
+    return {
+      gemini: this.env.GEMINI_API_KEY || this.env.GOOGLE_API_KEY,
+      openai: this.env.OPENAI_API_KEY,
+      anthropic: this.env.ANTHROPIC_API_KEY,
+    }
+  }
+
+  listProviders(ollamaReachable: boolean): { providers: VisionProviderInfo[]; defaultProvider: VisionProviderId } {
+    const keys = this.apiKeys()
+    const providers: VisionProviderInfo[] = [
+      {
+        id: "gemini",
+        label: "Gemini Flash (Cloud)",
+        available: Boolean(keys.gemini),
+        defaultModel: DEFAULT_CLOUD_MODELS.gemini,
+        kind: "cloud",
+      },
+      {
+        id: "openai",
+        label: "OpenAI Vision (Cloud)",
+        available: Boolean(keys.openai),
+        defaultModel: DEFAULT_CLOUD_MODELS.openai,
+        kind: "cloud",
+      },
+      {
+        id: "anthropic",
+        label: "Claude Vision (Cloud)",
+        available: Boolean(keys.anthropic),
+        defaultModel: DEFAULT_CLOUD_MODELS.anthropic,
+        kind: "cloud",
+      },
+      {
+        id: "ollama",
+        label: "Ollama (Local)",
+        available: ollamaReachable,
+        defaultModel: "gemma4:latest",
+        kind: "local",
+      },
+    ]
+
+    const envPref = this.env.TURTLE_MOODBOARD_VISION_PROVIDER as VisionProviderId | undefined
+    if (envPref && providers.some((p) => p.id === envPref && p.available)) {
+      return { providers, defaultProvider: envPref }
+    }
+    const firstAvail = providers.find((p) => p.available)?.id ?? "ollama"
+    return { providers, defaultProvider: firstAvail }
   }
 
   async inspectOllama(): Promise<{
@@ -185,7 +262,7 @@ export class VisionAnalyzer {
         })
         .sort((a, b) => b.score - a.score)
 
-      const envOverride = process.env.TURTLE_MOODBOARD_VISION_MODEL
+      const envOverride = this.env.TURTLE_MOODBOARD_VISION_MODEL
       const best =
         (envOverride && scored.find((s) => s.info.name === envOverride)?.info.name) ||
         scored.find((s) => s.score > 0)?.info.name ||
@@ -216,19 +293,127 @@ export class VisionAnalyzer {
     }
   }
 
-  async analyzeBase64(opts: {
-    imageBase64: string
-    model?: string
-    paletteHint?: string[]
-    availableMemMb?: number | null
-  }): Promise<SynaestheticMeta> {
-    const avail = opts.availableMemMb === undefined ? readAvailableMemMb() : opts.availableMemMb
+  private async runGemini(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+    const key = this.apiKeys().gemini
+    if (!key) throw new Error("GEMINI_API_KEY not configured")
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: "user",
+            parts: [
+              { text: prompt },
+              { inlineData: { mimeType: "image/jpeg", data: imageBase64 } },
+            ],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.35,
+          responseMimeType: "application/json",
+          responseSchema: SYNAESTHETIC_SCHEMA,
+        },
+      }),
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "")
+      throw new Error(`Gemini ${res.status}: ${detail.slice(0, 180)}`)
+    }
+    const json = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    }
+    const text = json.candidates?.[0]?.content?.parts?.[0]?.text ?? ""
+    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+  }
+
+  private async runOpenAI(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+    const key = this.apiKeys().openai
+    if (!key) throw new Error("OPENAI_API_KEY not configured")
+    const res = await this.fetchImpl("https://api.openai.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0.35,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: `${prompt}\nRespond strictly with JSON.` },
+              { type: "image_url", image_url: { url: `data:image/jpeg;base64,${imageBase64}`, detail: "low" } },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "")
+      throw new Error(`OpenAI ${res.status}: ${detail.slice(0, 180)}`)
+    }
+    const json = (await res.json()) as { choices?: Array<{ message?: { content?: string } }> }
+    const text = json.choices?.[0]?.message?.content ?? ""
+    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+  }
+
+  private async runAnthropic(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+    const key = this.apiKeys().anthropic
+    if (!key) throw new Error("ANTHROPIC_API_KEY not configured")
+    const res = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 512,
+        temperature: 0.35,
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/jpeg", data: imageBase64 },
+              },
+              { type: "text", text: `${prompt}\nReturn ONLY raw JSON matching the schema.` },
+            ],
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "")
+      throw new Error(`Anthropic ${res.status}: ${detail.slice(0, 180)}`)
+    }
+    const json = (await res.json()) as { content?: Array<{ text?: string }> }
+    const text = json.content?.[0]?.text ?? ""
+    return normalizeSynaestheticMeta(parseJsonFromText(text), model)
+  }
+
+  private async runOllama(
+    prompt: string,
+    imageBase64: string,
+    model?: string,
+    availableMemMb?: number | null,
+  ): Promise<SynaestheticMeta> {
+    const avail = availableMemMb === undefined ? readAvailableMemMb() : availableMemMb
     const status = await this.inspectOllama()
     if (!status.reachable) {
       throw new Error("Ollama is not reachable at " + this.baseUrl)
     }
 
-    const chosenModel = opts.model || status.selectedModel
+    const chosenModel = model || status.selectedModel
     if (!chosenModel) {
       throw new Error("No vision-capable Ollama model found (try: ollama pull moondream)")
     }
@@ -240,14 +425,9 @@ export class VisionAnalyzer {
         `Low free RAM (${avail} MiB available < ${MIN_SAFE_MEM_MB} MiB safety floor); close apps or unload models first`,
       )
     }
-    if (modelInfo && modelInfo.sizeGb > 12 && !opts.model) {
+    if (modelInfo && modelInfo.sizeGb > 12 && !model) {
       throw new Error(`Refusing to auto-load ${chosenModel} (${modelInfo.sizeGb} GB)`)
     }
-
-    const paletteNote =
-      opts.paletteHint && opts.paletteHint.length > 0
-        ? `\nExtracted palette swatches: ${opts.paletteHint.join(", ")}.`
-        : ""
 
     const res = await this.fetchImpl(`${this.baseUrl}/api/chat`, {
       method: "POST",
@@ -267,8 +447,8 @@ export class VisionAnalyzer {
         messages: [
           {
             role: "user",
-            content: `${ANALYSIS_PROMPT}${paletteNote}`,
-            images: [opts.imageBase64],
+            content: prompt,
+            images: [imageBase64],
           },
         ],
       }),
@@ -280,19 +460,76 @@ export class VisionAnalyzer {
       throw new Error(`Ollama ${res.status}: ${detail.slice(0, 180)}`)
     }
 
-    const data = (await res.json()) as {
-      message?: { content?: string }
-      response?: string
+    const data = (await res.json()) as { message?: { content?: string }; response?: string }
+    const rawText = data.message?.content ?? data.response ?? ""
+    return normalizeSynaestheticMeta(parseJsonFromText(rawText), chosenModel)
+  }
+
+  async resolveProvider(requested?: VisionProviderId): Promise<VisionProviderId> {
+    if (requested) return requested
+    const keys = this.apiKeys()
+    if (keys.gemini) return "gemini"
+    if (keys.openai) return "openai"
+    if (keys.anthropic) return "anthropic"
+    return "ollama"
+  }
+
+  async analyzeBase64(opts: {
+    imageBase64: string
+    provider?: VisionProviderId
+    model?: string
+    paletteHint?: string[]
+    extraContext?: string
+    availableMemMb?: number | null
+  }): Promise<SynaestheticMeta> {
+    const provider = await this.resolveProvider(opts.provider)
+    const paletteNote =
+      opts.paletteHint && opts.paletteHint.length > 0
+        ? `\nExtracted palette swatches: ${opts.paletteHint.join(", ")}.`
+        : ""
+    const extra = opts.extraContext ? `\n${opts.extraContext}` : ""
+    const prompt = `${ANALYSIS_PROMPT}${paletteNote}${extra}`
+
+    switch (provider) {
+      case "gemini":
+        return this.runGemini(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.gemini)
+      case "openai":
+        return this.runOpenAI(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.openai)
+      case "anthropic":
+        return this.runAnthropic(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.anthropic)
+      case "ollama":
+      default:
+        return this.runOllama(prompt, opts.imageBase64, opts.model, opts.availableMemMb)
     }
-    const rawText = (data.message?.content ?? data.response ?? "").trim()
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(rawText)
-    } catch {
-      const jsonMatch = rawText.match(/\{[\s\S]*\}/)
-      if (!jsonMatch) throw new Error("Vision model returned non-JSON output")
-      parsed = JSON.parse(jsonMatch[0]!)
-    }
-    return normalizeSynaestheticMeta(parsed, chosenModel)
+  }
+
+  async analyzeVideoGrid(opts: {
+    gridBase64: string
+    title: string
+    channel?: string
+    durationSec: number
+    colorScript: string[]
+    transcriptExcerpt?: string
+    provider?: VisionProviderId
+    model?: string
+    availableMemMb?: number | null
+  }): Promise<SynaestheticMeta> {
+    const lines = [
+      `This is a 2x2 temporal keyframe grid (top-left -> top-right -> bottom-left -> bottom-right) from a video.`,
+      `Title: "${opts.title}"${opts.channel ? ` by ${opts.channel}` : ""} (${Math.round(opts.durationSec)}s).`,
+      opts.transcriptExcerpt ? `Transcript excerpt: "${opts.transcriptExcerpt.slice(0, 600)}"` : "",
+      `Evaluate temporal visual progression, editing rhythm/pacing, cinematography, lighting, textures, and synaesthetic musical feel.`,
+    ]
+      .filter(Boolean)
+      .join("\n")
+
+    return this.analyzeBase64({
+      imageBase64: opts.gridBase64,
+      provider: opts.provider,
+      model: opts.model,
+      paletteHint: opts.colorScript,
+      extraContext: lines,
+      availableMemMb: opts.availableMemMb,
+    })
   }
 }

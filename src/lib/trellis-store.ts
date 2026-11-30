@@ -3,7 +3,7 @@ import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { boardsFile } from "../paths"
 import { synthesizeBoardPalette } from "./color-signature"
-import type { MoodboardDoc, PinnedReference, ReferenceItem, StyleGuideSummary } from "./types"
+import type { MoodboardDoc, PinnedReference, ReferenceItem, StyleGuideSummary, SynaestheticMeta, VideoReference } from "./types"
 
 export interface HubTarget {
   url: string
@@ -210,7 +210,7 @@ export class MoodboardStore {
 
   /** Upsert an ingested browser/upload visual reference into Trellis Hub as a VisualReference node. */
   async upsertVisualReference(item: ReferenceItem): Promise<{ synced: boolean; entityId: string; error?: string }> {
-    const suffix = item.id.replace(/^(upload|url|file):/, "").replace(/[^a-zA-Z0-9:_-]+/g, "-")
+    const suffix = item.id.replace(/^(upload|url|file|pinterest):/, "").replace(/[^a-zA-Z0-9:_-]+/g, "-")
     const entityId = `ref:${suffix}`
     const attrs: Record<string, unknown> = {
       refId: item.id,
@@ -228,6 +228,52 @@ export class MoodboardStore {
     }
     const res = await this.upsertEntity(entityId, "VisualReference", attrs)
     return { synced: res.ok, entityId, error: res.error }
+  }
+
+  /** Upsert an ingested video & its color script into Trellis Hub as a VideoReference node. */
+  async upsertVideoReference(video: VideoReference): Promise<{ synced: boolean; entityId: string; error?: string }> {
+    const suffix = video.id.replace(/^video:/, "").replace(/[^a-zA-Z0-9:_-]+/g, "-")
+    const entityId = `vref:${suffix}`
+    const attrs: Record<string, unknown> = {
+      videoId: video.id,
+      title: video.title,
+      channel: video.channel ?? null,
+      durationSec: video.durationSec,
+      width: video.width ?? null,
+      height: video.height ?? null,
+      sourceUrl: video.sourceUrl,
+      localPath: video.localPath,
+      colorScript: video.colorScript,
+      keyframeIds: video.keyframes.map((k) => k.frameId),
+      transcriptExcerpt: video.transcriptExcerpt ?? null,
+      tags: video.tags,
+      meta: video.meta ?? null,
+      updatedAt: new Date().toISOString(),
+    }
+    const res = await this.upsertEntity(entityId, "VideoReference", attrs)
+    return { synced: res.ok, entityId, error: res.error }
+  }
+
+  /** Update an existing item's synaesthetic metadata across any saved boards containing it. */
+  async updateItemMetaOnBoards(itemId: string, meta: SynaestheticMeta, targetBoardId?: string): Promise<void> {
+    const { docs } = await this.listBoards()
+    const normTarget = targetBoardId ? normalizeBoardId(targetBoardId) : null
+    for (const doc of docs) {
+      if (normTarget && doc.id !== normTarget) continue
+      let changed = false
+      const nextItems = doc.items.map((item) => {
+        if (item.id !== itemId) return item
+        changed = true
+        return {
+          ...item,
+          meta,
+          tags: [...new Set([...(item.tags ?? []), ...meta.tags])],
+        }
+      })
+      if (changed) {
+        await this.saveBoard({ ...doc, items: nextItems })
+      }
+    }
   }
 
   /** Pin an ingested item onto a Moodboard (creating it if needed) and sync. */

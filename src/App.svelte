@@ -12,6 +12,8 @@
     ReferenceItem,
     StyleGuideSummary,
     SynaestheticMeta,
+    VideoReference,
+    VisionProviderId,
     VisionStatus,
   } from "./lib/types"
 
@@ -41,6 +43,7 @@
 
   let indexStatus = $state<IndexStatus | null>(null)
   let visionStatus = $state<VisionStatus | null>(null)
+  let selectedProvider = $state<VisionProviderId>("gemini")
   let selectedVisionModel = $state("")
   let syncing = $state(false)
   let semanticBusy = $state(false)
@@ -49,7 +52,12 @@
   let batchPollTimer: ReturnType<typeof setInterval> | null = null
 
   let inspected = $state<ReferenceItem | null>(null)
+  let inspectedVideo = $state<VideoReference | null>(null)
   let similarNearby = $state<ReferenceItem[]>([])
+  let videoModalOpen = $state(false)
+  let videoUrlDraft = $state("")
+  let videoAnalyzeDraft = $state(false)
+  let videoIngesting = $state(false)
 
   let board = $state<MoodboardDoc>(makeInitialBoard())
   let savedBoards = $state<MoodboardDoc[]>([])
@@ -59,6 +67,7 @@
   let saving = $state(false)
   let urlModalOpen = $state(false)
   let urlDraft = $state("")
+  let urlImporting = $state(false)
   let draggingFile = $state(false)
   let toast = $state<string | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
@@ -164,8 +173,22 @@
 
   async function openInspector(item: ReferenceItem) {
     inspected = item
+    inspectedVideo = null
     similarNearby = []
-    if (item.source === "local" || item.source === "upload" || item.source === "url") {
+    if (item.videoId) {
+      try {
+        const vRes = await fetch(`/api/videos/${encodeURIComponent(item.videoId)}`)
+        const vData = (await vRes.json()) as { ok?: boolean; video?: VideoReference }
+        if (vRes.ok && vData.ok && vData.video) inspectedVideo = vData.video
+      } catch {}
+    }
+    if (
+      item.source === "local" ||
+      item.source === "upload" ||
+      item.source === "url" ||
+      item.source === "pinterest" ||
+      item.source === "video"
+    ) {
       try {
         const res = await fetch(
           `/api/search?similarTo=${encodeURIComponent(item.id)}&source=all&limit=8`,
@@ -247,23 +270,66 @@
     void refreshStatus()
   }
 
+  function isPinterestBoardLink(raw: string): boolean {
+    return /pinterest\.[a-z.]+\/[^/]+\/[^/]+/i.test(raw) && !/pinterest\.[a-z.]+\/pin\//i.test(raw)
+  }
+
   async function importImageUrl() {
     const clean = urlDraft.trim()
-    if (!clean) return
-    const res = await fetch("/api/uploads", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ url: clean }),
-    })
-    const data = (await res.json()) as { ok?: boolean; item?: ReferenceItem; error?: string }
-    if (res.ok && data.ok && data.item) {
-      items = [data.item, ...items]
-      urlDraft = ""
-      urlModalOpen = false
-      showToast("Imported reference image")
-      void refreshStatus()
-    } else {
-      showToast(data.error ?? "Import failed")
+    if (!clean || urlImporting) return
+    urlImporting = true
+    try {
+      const isBoard = isPinterestBoardLink(clean)
+      const endpoint = isBoard ? "/api/boards/import" : "/api/uploads"
+      const payload = isBoard
+        ? { url: clean, analyze: true, model: selectedVisionModel || undefined }
+        : { url: clean, analyze: true, model: selectedVisionModel || undefined }
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+      })
+      const data = (await res.json()) as {
+        ok?: boolean
+        kind?: string
+        item?: ReferenceItem
+        items?: ReferenceItem[]
+        board?: MoodboardDoc
+        downloaded?: number
+        visionStarted?: boolean
+        visionStatus?: VisionStatus
+        error?: string
+      }
+      if (!res.ok || !data.ok) {
+        showToast(data.error ?? "Import failed")
+        return
+      }
+      if (data.kind === "pinterest-board" && data.board) {
+        board = data.board
+        boardOpen = true
+        source = "pinterest"
+        urlDraft = ""
+        urlModalOpen = false
+        if (data.visionStatus) visionStatus = data.visionStatus
+        if (data.visionStarted && !batchPollTimer) {
+          batchPollTimer = setInterval(() => {
+            void refreshVisionStatus()
+          }, 2500)
+        }
+        await Promise.all([refreshBoardsAndGuides(), refreshStatus(), runSearch(false)])
+        const suffix = data.visionStarted ? " · generating vision metadata" : ""
+        showToast(`Imported ${data.downloaded ?? data.items?.length ?? 0} pins into "${data.board.name}"${suffix}`)
+        return
+      }
+      if (data.item) {
+        items = [data.item, ...items]
+        urlDraft = ""
+        urlModalOpen = false
+        showToast("Imported reference image")
+        void refreshStatus()
+      }
+    } finally {
+      urlImporting = false
     }
   }
 
@@ -274,6 +340,8 @@
       if (bRes.ok && bData.ok) {
         savedBoards = bData.docs ?? []
         hubConnected = Boolean(bData.hubConnected)
+        const updatedActive = savedBoards.find((d) => d.id === board.id)
+        if (updatedActive) board = updatedActive
       }
       const sgData = (await sgRes.json()) as { ok?: boolean; styleguides?: StyleGuideSummary[] }
       if (sgRes.ok && sgData.ok) {
@@ -333,12 +401,17 @@
       const data = (await res.json()) as { ok?: boolean; status?: VisionStatus }
       if (res.ok && data.ok && data.status) {
         visionStatus = data.status
+        if (data.status.provider) {
+          const curAvail = data.status.providers.find((p) => p.id === selectedProvider)?.available
+          if (!curAvail) selectedProvider = data.status.provider
+        }
         if (!selectedVisionModel && data.status.selectedModel) {
           selectedVisionModel = data.status.selectedModel
         }
         if (!data.status.batchRunning && batchPollTimer) {
           clearInterval(batchPollTimer)
           batchPollTimer = null
+          void refreshBoardsAndGuides()
           void runSearch(false)
         }
       }
@@ -354,7 +427,8 @@
         body: JSON.stringify({
           id: item.id,
           imageUrl: item.imageUrl,
-          model: selectedVisionModel || undefined,
+          provider: selectedProvider,
+          model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
           force,
         }),
       })
@@ -386,11 +460,78 @@
     }
   }
 
+  async function analyzeVideo(video: VideoReference) {
+    analyzing = true
+    try {
+      const res = await fetch(`/api/videos/${encodeURIComponent(video.id)}/analyze`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          provider: selectedProvider,
+          model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
+        }),
+      })
+      const data = (await res.json()) as {
+        ok?: boolean
+        video?: VideoReference
+        meta?: SynaestheticMeta
+        status?: VisionStatus
+        error?: string
+      }
+      if (data.status) visionStatus = data.status
+      if (res.ok && data.ok && data.meta && data.video) {
+        inspectedVideo = data.video
+        if (inspected) inspected = { ...inspected, meta: data.meta }
+        items = items.map((r) => (r.videoId === video.id ? { ...r, meta: data.meta } : r))
+        showToast("Generated video synaesthetic profile")
+      } else {
+        showToast(data.error ?? "Video analysis failed")
+      }
+    } finally {
+      analyzing = false
+    }
+  }
+
+  async function ingestVideoUrl() {
+    const clean = videoUrlDraft.trim()
+    if (!clean || videoIngesting) return
+    videoIngesting = true
+    showToast("Downloading & extracting keyframes via yt-dlp + ffmpeg...")
+    try {
+      const res = await fetch("/api/videos/ingest", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: clean,
+          analyze: videoAnalyzeDraft,
+          provider: selectedProvider,
+          model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
+        }),
+      })
+      const data = (await res.json()) as { ok?: boolean; video?: VideoReference; error?: string }
+      if (res.ok && data.ok && data.video) {
+        videoUrlDraft = ""
+        videoModalOpen = false
+        source = "video"
+        await runSearch(false)
+        showToast(`Ingested "${data.video.title}" (${data.video.keyframes.length} frames)`)
+      } else {
+        showToast(data.error ?? "Video ingest failed")
+      }
+    } finally {
+      videoIngesting = false
+    }
+  }
+
   async function startVisionBatch(limit = 5) {
     const res = await fetch("/api/vision/batch", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ limit, model: selectedVisionModel || undefined }),
+      body: JSON.stringify({
+        limit,
+        provider: selectedProvider,
+        model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
+      }),
     })
     const data = (await res.json()) as { ok?: boolean; status?: VisionStatus }
     if (data.status) visionStatus = data.status
@@ -448,6 +589,7 @@
       inspected = null
       boardOpen = false
       urlModalOpen = false
+      videoModalOpen = false
     }
   }}
 />
@@ -475,6 +617,7 @@
     {similarTarget}
     {indexStatus}
     {visionStatus}
+    {selectedProvider}
     {selectedVisionModel}
     {syncing}
     {semanticBusy}
@@ -502,12 +645,14 @@
     }}
     onSyncIndex={syncLocalIndex}
     onRunSemantic={runSemanticPass}
+    onSelectProvider={(p) => (selectedProvider = p)}
     onSelectVisionModel={(m) => (selectedVisionModel = m)}
     onStartVisionBatch={startVisionBatch}
     onStopVisionBatch={stopVisionBatch}
     onUnloadVision={unloadVision}
     onRefreshVision={refreshVisionStatus}
     onAddUrl={() => (urlModalOpen = true)}
+    onAddVideo={() => (videoModalOpen = true)}
     onUploadClick={() => fileInputEl?.click()}
     onOpenBoard={() => {
       boardOpen = true
@@ -550,12 +695,14 @@
   {#if inspected}
     <InspectorModal
       item={inspected}
+      video={inspectedVideo}
       similarItems={similarNearby}
       pinned={pinnedIds.has(inspected.id)}
       {extracting}
       {analyzing}
       onExtractPalette={extractPaletteForItem}
       onAnalyzeVibe={analyzeVibe}
+      onAnalyzeVideo={analyzeVideo}
       onSearchTerm={(term) => {
         query = term
         similarTarget = null
@@ -643,11 +790,59 @@
           void importImageUrl()
         }}
       >
-        <h3>Import Image URL</h3>
-        <input bind:value={urlDraft} placeholder="https://..." />
+        <h3>Import Image or Pinterest Board</h3>
+        <p class="url-hint">Paste a direct image URL or a public Pinterest board URL to download images, extract OKLCH palettes, and generate metadata.</p>
+        <input bind:value={urlDraft} placeholder="https://www.pinterest.com/user/board/ or https://.../image.jpg" disabled={urlImporting} />
         <div class="url-actions">
-          <button type="button" class="cancel-btn" onclick={() => (urlModalOpen = false)}>Cancel</button>
-          <button type="submit" class="ok-btn">Import</button>
+          <button type="button" class="cancel-btn" onclick={() => (urlModalOpen = false)} disabled={urlImporting}>Cancel</button>
+          <button type="submit" class="ok-btn" disabled={urlImporting}>
+            {urlImporting ? "Importing..." : isPinterestBoardLink(urlDraft) ? "Import Board" : "Import"}
+          </button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  {#if videoModalOpen}
+    <div
+      class="modal-backdrop"
+      role="presentation"
+      onclick={(e) => {
+        if (e.target === e.currentTarget && !videoIngesting) videoModalOpen = false
+      }}
+    >
+      <form
+        class="url-modal"
+        onsubmit={(e) => {
+          e.preventDefault()
+          void ingestVideoUrl()
+        }}
+      >
+        <h3>Ingest Video (YouTube / URL → MP4 + Color Script)</h3>
+        <p class="url-hint">
+          Downloads via <code>yt-dlp</code> into <code>$HOME/blobs/videos</code>, extracts keyframes &amp; OKLCH color script, and syncs a Trellis <code>VideoReference</code>.
+        </p>
+        <input
+          bind:value={videoUrlDraft}
+          placeholder="https://www.youtube.com/watch?v=..."
+          disabled={videoIngesting}
+        />
+        <label class="chk-row">
+          <input type="checkbox" bind:checked={videoAnalyzeDraft} disabled={videoIngesting} />
+          <span>Generate synaesthetic profile ({selectedProvider})</span>
+        </label>
+        <div class="url-actions">
+          <button
+            type="button"
+            class="cancel-btn"
+            onclick={() => (videoModalOpen = false)}
+            disabled={videoIngesting}
+          >
+            Cancel
+          </button>
+          <button type="submit" class="ok-btn" disabled={videoIngesting}>
+            {videoIngesting ? "Ingesting..." : "Ingest Video"}
+          </button>
         </div>
       </form>
     </div>
@@ -706,7 +901,22 @@
     font-size: 0.95rem;
   }
 
-  .url-modal input {
+  .url-hint {
+    margin: 0;
+    font-size: 0.76rem;
+    color: var(--muted, #9aa0a6);
+    line-height: 1.35;
+  }
+
+  .chk-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.8rem;
+    color: var(--fg);
+  }
+
+  .url-modal input:not([type="checkbox"]) {
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 8px;

@@ -1,14 +1,16 @@
 <script lang="ts">
-  import type { ReferenceItem } from "../lib/types"
+  import type { ReferenceItem, VideoReference } from "../lib/types"
 
   interface Props {
     item: ReferenceItem
+    video?: VideoReference | null
     similarItems: ReferenceItem[]
     pinned: boolean
     extracting: boolean
     analyzing: boolean
     onExtractPalette: (item: ReferenceItem) => void
     onAnalyzeVibe: (item: ReferenceItem, force?: boolean) => void
+    onAnalyzeVideo?: (video: VideoReference) => void
     onSearchTerm: (term: string) => void
     onTogglePin: (item: ReferenceItem) => void
     onFindSimilar: (item: ReferenceItem) => void
@@ -21,12 +23,14 @@
 
   let {
     item,
+    video = null,
     similarItems,
     pinned,
     extracting,
     analyzing,
     onExtractPalette,
     onAnalyzeVibe,
+    onAnalyzeVideo,
     onSearchTerm,
     onTogglePin,
     onFindSimilar,
@@ -122,9 +126,9 @@
             type="button"
             class="mini-btn"
             disabled={analyzing}
-            onclick={() => onAnalyzeVibe(item, Boolean(item.meta))}
+            onclick={() => (video && onAnalyzeVideo ? onAnalyzeVideo(video) : onAnalyzeVibe(item, Boolean(item.meta)))}
           >
-            {analyzing ? "Analyzing..." : item.meta ? "Re-analyze" : "Analyze Vibe"}
+            {analyzing ? "Analyzing..." : item.meta ? "Re-analyze" : video ? "Analyze Video Vibe" : "Analyze Vibe"}
           </button>
         </div>
 
@@ -173,11 +177,63 @@
           <div class="model-foot">Analyzed by {item.meta.model}</div>
         {:else}
           <p class="vibe-hint">
-            Runs on-demand local Ollama vision analysis (320px thumbnail, auto-unloads after 30s) to
-            generate description, textures, mood, and synaesthetic key/sonic cues.
+            Runs on-demand AI vision analysis (cloud Gemini/OpenAI/Claude or local Ollama fallback)
+            to generate description, textures, mood, and synaesthetic key/sonic cues.
           </p>
         {/if}
       </section>
+
+      {#if video}
+        <section class="video-sec">
+          <div class="sec-head">
+            <strong>Video Color Script ({Math.round(video.durationSec)}s)</strong>
+            <button type="button" class="mini-btn" onclick={() => onSendToPalette(video.colorScript)}>
+              Color Script → Palette ↗
+            </button>
+          </div>
+          <div class="swatches-strip">
+            {#each video.colorScript as hex}
+              <button
+                type="button"
+                class="swatch-cell"
+                style:background={hex}
+                onclick={() => onCopy(hex, hex)}
+              >
+                <span>{hex}</span>
+              </button>
+            {/each}
+          </div>
+          {#if video.channel}
+            <div class="model-foot">Channel: {video.channel}</div>
+          {/if}
+          {#if video.transcriptExcerpt}
+            <p class="transcript-box">{video.transcriptExcerpt}</p>
+          {/if}
+          <div class="kf-grid">
+            {#each video.keyframes as kf (kf.frameId)}
+              <button
+                type="button"
+                class="kf-item"
+                class:active={kf.frameId === item.id}
+                onclick={() =>
+                  onInspect({
+                    ...item,
+                    id: kf.frameId,
+                    thumbUrl: kf.thumbUrl,
+                    imageUrl: `/api/raw?id=${encodeURIComponent(kf.frameId)}`,
+                    palette: kf.palette,
+                    timestampSec: kf.timestampSec,
+                    videoId: video.id,
+                  })}
+                title="Inspect frame @ {Math.round(kf.timestampSec)}s"
+              >
+                <img src={kf.thumbUrl} alt="" />
+                <span>{Math.round(kf.timestampSec)}s</span>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
 
       <section class="details-sec">
         {#if item.width && item.height}
@@ -398,6 +454,67 @@
     font-family: var(--font-mono);
     font-size: 0.68rem;
     color: var(--muted);
+  }
+
+  .video-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    border-top: 1px solid var(--border);
+    padding-top: 0.75rem;
+  }
+
+  .transcript-box {
+    margin: 0;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.5rem 0.6rem;
+    font-size: 0.74rem;
+    line-height: 1.45;
+    color: var(--muted);
+    max-height: 88px;
+    overflow-y: auto;
+  }
+
+  .kf-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.4rem;
+  }
+
+  .kf-item {
+    position: relative;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    overflow: hidden;
+    padding: 0;
+    aspect-ratio: 16 / 9;
+    background: var(--bg);
+  }
+
+  .kf-item.active {
+    border-color: var(--fg);
+    box-shadow: 0 0 0 1px var(--fg);
+  }
+
+  .kf-item img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .kf-item span {
+    position: absolute;
+    right: 4px;
+    bottom: 4px;
+    background: rgba(11, 12, 14, 0.8);
+    color: #fff;
+    font-family: var(--font-mono);
+    font-size: 0.64rem;
+    padding: 1px 4px;
+    border-radius: 4px;
   }
 
   .sec-head {

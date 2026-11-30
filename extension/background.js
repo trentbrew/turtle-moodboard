@@ -3,6 +3,7 @@ const PALETTE_BASE = "http://127.0.0.1:19556"
 
 const MENU_CLIP = "turtle-moodboard-clip"
 const MENU_CLIP_ANALYZE = "turtle-moodboard-clip-analyze"
+const MENU_CLIP_VIDEO = "turtle-moodboard-clip-video"
 
 function ensureMenus() {
   chrome.contextMenus.removeAll(() => {
@@ -13,8 +14,13 @@ function ensureMenus() {
     })
     chrome.contextMenus.create({
       id: MENU_CLIP_ANALYZE,
-      title: "Clip & Analyze Vibe (Ollama)",
+      title: "Clip & Analyze Vibe",
       contexts: ["image"],
+    })
+    chrome.contextMenus.create({
+      id: MENU_CLIP_VIDEO,
+      title: "Clip Video (mp4 + Color Script)",
+      contexts: ["page", "video"],
     })
   })
 }
@@ -181,7 +187,61 @@ async function togglePickerOnTab(tab) {
   } catch {}
 }
 
+export async function clipVideo({ pageUrl, tabId, analyze, boardId }) {
+  const settings = await getSettings()
+  const shouldAnalyze = analyze ?? settings.analyze
+  const targetBoardId = boardId !== undefined ? boardId : settings.boardId
+
+  await showPageToast(tabId, {
+    status: "loading",
+    message: "Downloading mp4 & extracting Color Script...",
+  })
+
+  try {
+    const res = await fetch(`${API_BASE}/api/videos/ingest`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        url: pageUrl,
+        analyze: shouldAnalyze,
+        boardId: targetBoardId || undefined,
+      }),
+    })
+    const data = await res.json().catch(() => null)
+    if (!res.ok || !data?.ok || !data?.video) {
+      throw new Error(data?.error || `Server returned ${res.status}`)
+    }
+    const palette = data.video.colorScript || []
+    const paletteHash = palette.map((h) => h.replace(/^#/, "").toLowerCase()).join("-")
+    const payload = {
+      status: "ok",
+      palette,
+      meta: data.video.meta || null,
+      graphSynced: Boolean(data.graphSynced),
+      pinnedBoardId: data.pinnedBoardId || null,
+      analysisError: data.analysisError || null,
+      moodboardUrl: `${API_BASE}/?palette=${paletteHash}`,
+      paletteUrl: paletteHash ? `${PALETTE_BASE}/#${paletteHash}` : PALETTE_BASE,
+    }
+    await showPageToast(tabId, payload)
+    return { ok: true, ...payload }
+  } catch (err) {
+    const message =
+      err instanceof TypeError
+        ? "Turtle Moodboard offline (:19557) — run: turtle moodboard"
+        : err?.message || "Video clip failed"
+    await showPageToast(tabId, { status: "error", message })
+    return { ok: false, error: message }
+  }
+}
+
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === MENU_CLIP_VIDEO) {
+    const targetUrl = info.pageUrl || tab?.url || ""
+    if (!targetUrl) return
+    void clipVideo({ pageUrl: targetUrl, tabId: tab?.id })
+    return
+  }
   if (!info.srcUrl) return
   const analyze = info.menuItemId === MENU_CLIP_ANALYZE
   void clipImage({
@@ -205,6 +265,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       imageUrl: msg.imageUrl,
       pageUrl: msg.pageUrl || sender.tab?.url || "",
       title: msg.title || sender.tab?.title || "",
+      tabId: msg.tabId ?? sender.tab?.id,
+      analyze: msg.analyze,
+      boardId: msg.boardId,
+    }).then(sendResponse)
+    return true
+  }
+  if (msg?.type === "turtle-moodboard-clip-video") {
+    void clipVideo({
+      pageUrl: msg.pageUrl || sender.tab?.url || "",
       tabId: msg.tabId ?? sender.tab?.id,
       analyze: msg.analyze,
       boardId: msg.boardId,

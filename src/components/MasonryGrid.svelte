@@ -48,7 +48,9 @@
 
           <div class="card-overlay">
             <div class="overlay-top">
-              <span class="source-badge">{item.source}</span>
+              <span class="source-badge">
+                {item.source}{item.timestampSec != null ? ` · ${Math.round(item.timestampSec)}s` : ""}
+              </span>
               <button
                 type="button"
                 class="pin-btn"

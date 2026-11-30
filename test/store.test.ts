@@ -195,7 +195,7 @@ describe("MoodboardStore and HTTP server", () => {
       thumbsRoot: join(dir, "thumbs"),
       uploadsRoot: join(dir, "uploads"),
     })
-    const vision = new VisionAnalyzer({ fetchImpl: fakeVisionFetch })
+    const vision = new VisionAnalyzer({ fetchImpl: fakeVisionFetch, env: {} })
 
     const handler = createRequestHandler({
       index,
@@ -242,6 +242,175 @@ describe("MoodboardStore and HTTP server", () => {
     expect(upBody.pinnedBoardId).toBe("moodboard:clipped-inbox")
     expect(entities.get(upBody.graphEntityId)?.type).toBe("VisualReference")
     expect(entities.get("moodboard:clipped-inbox")?.type).toBe("Moodboard")
+
+    index.close()
+  })
+
+  test("ingests a Pinterest board into index, OKLCH palettes, Moodboard, and automatic vision metadata", async () => {
+    const dir = makeTempDir()
+    const entities = new Map<string, { id: string; type: string; attributes: Record<string, unknown> }>()
+
+    const pngPath = join(dir, "pin.png")
+    const proc = Bun.spawn(["magick", "-size", "24x24", "xc:#E76F51", pngPath])
+    await proc.exited
+    const pngBytes = new Uint8Array(await Bun.file(pngPath).arrayBuffer())
+
+    const fakeHubFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      if (url.pathname === "/entities" && method === "GET") {
+        const type = url.searchParams.get("type")
+        return Response.json({ entities: [...entities.values()].filter((e) => !type || e.type === type) })
+      }
+      if (url.pathname.startsWith("/entities/") && method === "PUT") {
+        const id = decodeURIComponent(url.pathname.slice("/entities/".length))
+        const existing = entities.get(id)
+        if (!existing) return new Response("not found", { status: 404 })
+        existing.attributes = { ...existing.attributes, ...JSON.parse(String(init?.body ?? "{}")) }
+        return Response.json(existing)
+      }
+      if (url.pathname === "/entities" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id: string
+          type: string
+          attributes: Record<string, unknown>
+        }
+        entities.set(body.id, body)
+        return Response.json(body, { status: 201 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const fakeVisionFetch = (async (input: string | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/api/tags") {
+        return Response.json({ models: [{ name: "moondream:latest", size: 1.7 * 1024 ** 3 }] })
+      }
+      if (url.pathname === "/api/ps") return Response.json({ models: [] })
+      if (url.pathname === "/api/chat") {
+        return Response.json({
+          message: {
+            content: JSON.stringify({
+              description: "Warm terracotta study.",
+              mood: "sunlit minimalism",
+              feeling: "tactile warmth",
+              textures: ["matte clay"],
+              lighting: "direct golden hour",
+              synaesthesia: {
+                keySignature: "D major",
+                tempo: "96 BPM",
+                sonicProfile: "nylon guitar",
+                temperature: "warm",
+                tactileWeight: "medium",
+                season: "late summer",
+              },
+              tags: ["terracotta", "warm"],
+            }),
+          },
+        })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const htmlPayload = `<html><script id="__PWS_INITIAL_PROPS__" type="application/json">${JSON.stringify({
+      initialReduxState: {
+        boards: {
+          "9001": {
+            id: "9001",
+            name: "turtle_labs",
+            description: "Turtle visual research",
+            url: "/trent_brew/turtle_labs/",
+            pin_count: 1,
+            privacy: "public",
+          },
+        },
+      },
+    })}</script></html>`
+
+    const fakeNetFetch = (async (input: string | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/trent_brew/turtle_labs/") {
+        return new Response(htmlPayload, { status: 200 })
+      }
+      if (url.pathname === "/resource/BoardFeedResource/get/") {
+        return Response.json({
+          resource_response: {
+            bookmark: null,
+            data: [
+              {
+                id: "pin_abc",
+                type: "pin",
+                title: "Terracotta Tile",
+                description: "Lab material study",
+                link: "https://example.com/material",
+                images: {
+                  orig: { url: "https://i.pinimg.com/originals/aa/bb/cc.png", width: 24, height: 24 },
+                },
+              },
+            ],
+          },
+        })
+      }
+      if (url.hostname === "i.pinimg.com") {
+        return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    const store = new MoodboardStore({
+      storePath: join(dir, "boards.json"),
+      hub: { url: "http://127.0.0.1:4310" },
+      fetchImpl: fakeHubFetch,
+    })
+    const index = new VisualIndex({
+      dbPath: join(dir, "index.sqlite"),
+      thumbsRoot: join(dir, "thumbs"),
+      uploadsRoot: join(dir, "uploads"),
+    })
+    const vision = new VisionAnalyzer({ fetchImpl: fakeVisionFetch, env: {} })
+
+    const handler = createRequestHandler({
+      index,
+      store,
+      vision,
+      fetchImpl: fakeNetFetch,
+      uploadsRoot: join(dir, "uploads"),
+    })
+
+    const res = await handler(
+      new Request("http://127.0.0.1:19557/api/boards/import", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: "https://www.pinterest.com/trent_brew/turtle_labs/",
+          waitForVision: true,
+        }),
+      }),
+    )
+    const body = (await res.json()) as {
+      ok: boolean
+      kind: string
+      downloaded: number
+      board: MoodboardDoc
+      boardPalette: string[]
+      graphSyncedCount: number
+      visionStarted: boolean
+      items: Array<{ id: string; palette: string[]; meta?: { mood?: string } }>
+    }
+
+    expect(res.status).toBe(200)
+    expect(body.ok).toBe(true)
+    expect(body.kind).toBe("pinterest-board")
+    expect(body.downloaded).toBe(1)
+    expect(body.board.id).toBe("moodboard:turtle-labs")
+    expect(body.boardPalette).toContain("#E76F51")
+    expect(body.graphSyncedCount).toBe(1)
+    expect(body.visionStarted).toBe(true)
+    expect(body.items[0]!.palette).toContain("#E76F51")
+    expect(body.items[0]!.meta?.mood).toBe("sunlit minimalism")
+    expect(body.board.items[0]!.meta?.mood).toBe("sunlit minimalism")
+    expect(entities.get("moodboard:turtle-labs")?.type).toBe("Moodboard")
+    expect(entities.get("ref:pin_abc")?.type).toBe("VisualReference")
 
     index.close()
   })

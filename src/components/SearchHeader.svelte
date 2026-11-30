@@ -1,5 +1,11 @@
 <script lang="ts">
-  import type { IndexStatus, ReferenceItem, ReferenceSource, VisionStatus } from "../lib/types"
+  import type {
+    IndexStatus,
+    ReferenceItem,
+    ReferenceSource,
+    VisionProviderId,
+    VisionStatus,
+  } from "../lib/types"
 
   export type SourceFilter = "all" | ReferenceSource
 
@@ -10,6 +16,7 @@
     similarTarget: ReferenceItem | null
     indexStatus: IndexStatus | null
     visionStatus: VisionStatus | null
+    selectedProvider: VisionProviderId
     selectedVisionModel: string
     syncing: boolean
     semanticBusy: boolean
@@ -23,12 +30,14 @@
     onClearSimilar: () => void
     onSyncIndex: () => void
     onRunSemantic: () => void
+    onSelectProvider: (provider: VisionProviderId) => void
     onSelectVisionModel: (model: string) => void
     onStartVisionBatch: (limit: number) => void
     onStopVisionBatch: () => void
     onUnloadVision: () => void
     onRefreshVision: () => void
     onAddUrl: () => void
+    onAddVideo: () => void
     onUploadClick: () => void
     onOpenBoard: () => void
   }
@@ -40,6 +49,7 @@
     similarTarget,
     indexStatus,
     visionStatus,
+    selectedProvider,
     selectedVisionModel,
     syncing,
     semanticBusy,
@@ -53,12 +63,14 @@
     onClearSimilar,
     onSyncIndex,
     onRunSemantic,
+    onSelectProvider,
     onSelectVisionModel,
     onStartVisionBatch,
     onStopVisionBatch,
     onUnloadVision,
     onRefreshVision,
     onAddUrl,
+    onAddVideo,
     onUploadClick,
     onOpenBoard,
   }: Props = $props()
@@ -69,6 +81,8 @@
   const SOURCES: ReadonlyArray<{ id: SourceFilter; label: string }> = [
     { id: "local", label: "Local" },
     { id: "all", label: "All Sources" },
+    { id: "video", label: "Videos" },
+    { id: "pinterest", label: "Pinterest" },
     { id: "arena", label: "Are.na" },
     { id: "same-energy", label: "Same Energy" },
   ]
@@ -141,8 +155,11 @@
         />
         <span>+ Color</span>
       </label>
-      <button type="button" class="tool-btn" onclick={onAddUrl} title="Import image from URL">
+      <button type="button" class="tool-btn" onclick={onAddUrl} title="Import image or Pinterest board URL">
         + URL
+      </button>
+      <button type="button" class="tool-btn" onclick={onAddVideo} title="Ingest YouTube / video via yt-dlp + ffmpeg">
+        + Video
       </button>
       <button type="button" class="tool-btn" onclick={onUploadClick} title="Upload or drag-drop images">
         + File
@@ -211,70 +228,92 @@
           {:else if (visionStatus?.loadedModels.length ?? 0) > 0}
             Ollama Loaded
           {:else}
-            Ollama Vibe ({visionStatus?.analyzedCount ?? 0})
+            AI Vibe ({selectedProvider} · {visionStatus?.analyzedCount ?? 0})
           {/if}
         </button>
 
         {#if visionOpen}
-          <div class="vision-popover" role="dialog" aria-label="Ollama vision controls">
+          <div class="vision-popover" role="dialog" aria-label="AI vision controls">
             <div class="vp-row">
               <strong>Synaesthetic Metadata</strong>
-              {#if visionStatus?.availableMemMb != null}
+              {#if selectedProvider !== "ollama"}
+                <span class="ram-pill">0 MB local RAM</span>
+              {:else if visionStatus?.availableMemMb != null}
                 <span class="ram-pill">
                   {(visionStatus.availableMemMb / 1024).toFixed(1)} GiB free
                 </span>
               {/if}
             </div>
 
-            {#if !visionStatus?.ollamaReachable}
-              <p class="vp-note">Ollama not reachable on <code>127.0.0.1:11434</code>.</p>
-            {:else}
-              <label class="vp-field">
-                <span>Vision Model (30s auto-unload · 2 threads)</span>
-                <select
-                  value={selectedVisionModel}
-                  onchange={(e) => onSelectVisionModel(e.currentTarget.value)}
-                >
-                  {#each visionStatus.models as m}
-                    <option value={m.name}>
-                      {m.name} ({m.sizeGb} GB){m.loaded ? " · loaded" : ""}
-                    </option>
-                  {/each}
-                </select>
-              </label>
+            <label class="vp-field">
+              <span>Vision Provider</span>
+              <select
+                value={selectedProvider}
+                onchange={(e) => onSelectProvider(e.currentTarget.value as VisionProviderId)}
+              >
+                {#each visionStatus?.providers ?? [] as p}
+                  <option value={p.id} disabled={!p.available}>
+                    {p.label}{p.available ? "" : " (unavailable)"}
+                  </option>
+                {/each}
+              </select>
+            </label>
 
-              {@const activeInfo = visionStatus.models.find((m) => m.name === selectedVisionModel)}
-              {#if activeInfo?.warning}
-                <p class="vp-warn">{activeInfo.warning}</p>
-              {/if}
+            {#if selectedProvider === "ollama"}
+              {#if !visionStatus?.ollamaReachable}
+                <p class="vp-note">Ollama not reachable on <code>127.0.0.1:11434</code>.</p>
+              {:else}
+                <label class="vp-field">
+                  <span>Ollama Model (30s auto-unload · 2 threads)</span>
+                  <select
+                    value={selectedVisionModel}
+                    onchange={(e) => onSelectVisionModel(e.currentTarget.value)}
+                  >
+                    {#each visionStatus.models as m}
+                      <option value={m.name}>
+                        {m.name} ({m.sizeGb} GB){m.loaded ? " · loaded" : ""}
+                      </option>
+                    {/each}
+                  </select>
+                </label>
 
-              {#if visionStatus.lastError}
-                <p class="vp-err">{visionStatus.lastError}</p>
-              {/if}
-
-              <div class="vp-actions">
-                {#if visionStatus.batchRunning}
-                  <button type="button" class="mini-btn warn" onclick={onStopVisionBatch}>
-                    Stop Batch ({visionStatus.batchDone}/{visionStatus.batchTotal})
-                  </button>
-                {:else}
-                  <button type="button" class="mini-btn solid" onclick={() => onStartVisionBatch(5)}>
-                    Analyze Next 5
-                  </button>
+                {@const activeInfo = visionStatus.models.find((m) => m.name === selectedVisionModel)}
+                {#if activeInfo?.warning}
+                  <p class="vp-warn">{activeInfo.warning}</p>
                 {/if}
+              {/if}
+            {:else}
+              {@const pInfo = visionStatus?.providers.find((p) => p.id === selectedProvider)}
+              <p class="vp-note">
+                Using <code>{pInfo?.defaultModel ?? selectedProvider}</code> via cloud API (~1–2s, zero CPU/RAM spike).
+              </p>
+            {/if}
+
+            {#if visionStatus?.lastError}
+              <p class="vp-err">{visionStatus.lastError}</p>
+            {/if}
+
+            <div class="vp-actions">
+              {#if visionStatus?.batchRunning}
+                <button type="button" class="mini-btn warn" onclick={onStopVisionBatch}>
+                  Stop Batch ({visionStatus.batchDone}/{visionStatus.batchTotal})
+                </button>
+              {:else}
+                <button type="button" class="mini-btn solid" onclick={() => onStartVisionBatch(5)}>
+                  Analyze Next 5
+                </button>
+              {/if}
+              {#if selectedProvider === "ollama"}
                 <button
                   type="button"
                   class="mini-btn"
-                  disabled={(visionStatus.loadedModels.length ?? 0) === 0}
+                  disabled={(visionStatus?.loadedModels.length ?? 0) === 0}
                   onclick={onUnloadVision}
                 >
                   Unload RAM
                 </button>
-              </div>
-              <p class="vp-tip">
-                Tip: <code>ollama pull moondream</code> (~1.7 GB) runs 5× lighter on 15 GiB RAM.
-              </p>
-            {/if}
+              {/if}
+            </div>
           </div>
         {/if}
       </div>
@@ -585,7 +624,6 @@
   }
 
   .vp-note,
-  .vp-tip,
   .vp-warn,
   .vp-err {
     margin: 0;

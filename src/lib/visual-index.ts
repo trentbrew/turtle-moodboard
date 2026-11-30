@@ -12,7 +12,7 @@ import {
   SIGNATURE_DIM,
 } from "./color-signature"
 import { GraphdClient } from "./graphd-client"
-import type { IndexStatus, ReferenceItem, ReferenceSource, SynaestheticMeta } from "./types"
+import type { IndexStatus, ReferenceItem, ReferenceSource, SynaestheticMeta, VideoKeyframe, VideoReference } from "./types"
 
 export interface IndexedImageRow {
   id: string
@@ -29,8 +29,30 @@ export interface IndexedImageRow {
   meta_json: string | null
   source_url: string | null
   page_url: string | null
+  video_id: string | null
+  timestamp_sec: number | null
   thumb_path: string | null
   indexed_at: string
+}
+
+export interface VideoRow {
+  id: string
+  title: string
+  channel: string | null
+  duration_sec: number
+  width: number
+  height: number
+  source_url: string
+  local_path: string
+  poster_path: string
+  sheet_path: string
+  grid_path: string
+  keyframes_json: string
+  color_script_json: string
+  transcript_excerpt: string | null
+  tags_json: string
+  meta_json: string | null
+  created_at: string
 }
 
 export interface SearchOptions {
@@ -144,11 +166,34 @@ export class VisualIndex {
         meta_json TEXT,
         source_url TEXT,
         page_url TEXT,
+        video_id TEXT,
+        timestamp_sec REAL,
         thumb_path TEXT,
         indexed_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_images_source ON images(source);
       CREATE INDEX IF NOT EXISTS idx_images_mtime ON images(mtime DESC);
+
+      CREATE TABLE IF NOT EXISTS videos (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        channel TEXT,
+        duration_sec REAL NOT NULL DEFAULT 0,
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        source_url TEXT NOT NULL,
+        local_path TEXT NOT NULL,
+        poster_path TEXT NOT NULL,
+        sheet_path TEXT NOT NULL,
+        grid_path TEXT NOT NULL,
+        keyframes_json TEXT NOT NULL,
+        color_script_json TEXT NOT NULL,
+        transcript_excerpt TEXT,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        meta_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_videos_created ON videos(created_at DESC);
     `)
 
     // Safe migrations for existing SQLite databases
@@ -162,6 +207,12 @@ export class VisualIndex {
     }
     if (!colNames.has("page_url")) {
       this.db.run("ALTER TABLE images ADD COLUMN page_url TEXT;")
+    }
+    if (!colNames.has("video_id")) {
+      this.db.run("ALTER TABLE images ADD COLUMN video_id TEXT;")
+    }
+    if (!colNames.has("timestamp_sec")) {
+      this.db.run("ALTER TABLE images ADD COLUMN timestamp_sec REAL;")
     }
   }
 
@@ -189,16 +240,18 @@ export class VisualIndex {
   }
 
   upsertRow(
-    row: Omit<IndexedImageRow, "indexed_at" | "meta_json" | "source_url" | "page_url"> & {
+    row: Omit<IndexedImageRow, "indexed_at" | "meta_json" | "source_url" | "page_url" | "video_id" | "timestamp_sec"> & {
       meta_json?: string | null
       source_url?: string | null
       page_url?: string | null
+      video_id?: string | null
+      timestamp_sec?: number | null
       indexed_at?: string
     },
   ): void {
     const stmt = this.db.query(`
-      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, meta_json, source_url, page_url, thumb_path, indexed_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, meta_json, source_url, page_url, video_id, timestamp_sec, thumb_path, indexed_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
       ON CONFLICT(id) DO UPDATE SET
         source = excluded.source,
         path_or_url = excluded.path_or_url,
@@ -213,6 +266,8 @@ export class VisualIndex {
         meta_json = COALESCE(excluded.meta_json, images.meta_json),
         source_url = COALESCE(excluded.source_url, images.source_url),
         page_url = COALESCE(excluded.page_url, images.page_url),
+        video_id = COALESCE(excluded.video_id, images.video_id),
+        timestamp_sec = COALESCE(excluded.timestamp_sec, images.timestamp_sec),
         thumb_path = excluded.thumb_path,
         indexed_at = excluded.indexed_at
     `)
@@ -231,6 +286,8 @@ export class VisualIndex {
       row.meta_json ?? null,
       row.source_url ?? null,
       row.page_url ?? null,
+      row.video_id ?? null,
+      row.timestamp_sec ?? null,
       row.thumb_path,
       row.indexed_at ?? new Date().toISOString(),
     )
@@ -285,9 +342,111 @@ export class VisualIndex {
       palette,
       tags,
       meta,
+      videoId: row.video_id ?? undefined,
+      timestampSec: row.timestamp_sec ?? undefined,
       score,
       similarityReason,
     }
+  }
+
+  upsertVideo(video: VideoReference & { posterPath: string; sheetPath: string; gridPath: string }): void {
+    this.db
+      .query(`
+      INSERT INTO videos (id, title, channel, duration_sec, width, height, source_url, local_path, poster_path, sheet_path, grid_path, keyframes_json, color_script_json, transcript_excerpt, tags_json, meta_json, created_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+      ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        channel = excluded.channel,
+        duration_sec = excluded.duration_sec,
+        width = excluded.width,
+        height = excluded.height,
+        source_url = excluded.source_url,
+        local_path = excluded.local_path,
+        poster_path = excluded.poster_path,
+        sheet_path = excluded.sheet_path,
+        grid_path = excluded.grid_path,
+        keyframes_json = excluded.keyframes_json,
+        color_script_json = excluded.color_script_json,
+        transcript_excerpt = excluded.transcript_excerpt,
+        tags_json = excluded.tags_json,
+        meta_json = COALESCE(excluded.meta_json, videos.meta_json)
+    `)
+      .run(
+        video.id,
+        video.title,
+        video.channel ?? null,
+        video.durationSec,
+        video.width ?? 0,
+        video.height ?? 0,
+        video.sourceUrl,
+        video.localPath,
+        video.posterPath,
+        video.sheetPath,
+        video.gridPath,
+        JSON.stringify(video.keyframes),
+        JSON.stringify(video.colorScript),
+        video.transcriptExcerpt ?? null,
+        JSON.stringify(video.tags),
+        video.meta ? JSON.stringify(video.meta) : null,
+        video.createdAt,
+      )
+  }
+
+  rowToVideoReference(row: VideoRow): VideoReference {
+    let meta: SynaestheticMeta | undefined
+    if (row.meta_json) {
+      try {
+        meta = JSON.parse(row.meta_json) as SynaestheticMeta
+      } catch {}
+    }
+    return {
+      id: row.id,
+      title: row.title,
+      channel: row.channel ?? undefined,
+      durationSec: row.duration_sec,
+      width: row.width || undefined,
+      height: row.height || undefined,
+      sourceUrl: row.source_url,
+      localPath: row.local_path,
+      posterUrl: `/api/thumb?id=${encodeURIComponent((JSON.parse(row.keyframes_json) as VideoKeyframe[])[0]?.frameId ?? "")}`,
+      sheetUrl: `/api/videos/${encodeURIComponent(row.id)}/sheet`,
+      keyframes: JSON.parse(row.keyframes_json) as VideoKeyframe[],
+      colorScript: JSON.parse(row.color_script_json) as string[],
+      transcriptExcerpt: row.transcript_excerpt ?? undefined,
+      tags: JSON.parse(row.tags_json) as string[],
+      meta,
+      createdAt: row.created_at,
+    }
+  }
+
+  getVideoRow(id: string): VideoRow | null {
+    return (this.db.query("SELECT * FROM videos WHERE id = ?1").get(id) as VideoRow | null) ?? null
+  }
+
+  getVideoById(id: string): VideoReference | null {
+    const row = this.getVideoRow(id)
+    return row ? this.rowToVideoReference(row) : null
+  }
+
+  listVideos(limit = 50): VideoReference[] {
+    const rows = this.db
+      .query("SELECT * FROM videos ORDER BY created_at DESC LIMIT ?1")
+      .all(limit) as VideoRow[]
+    return rows.map((r) => this.rowToVideoReference(r))
+  }
+
+  setVideoMeta(id: string, meta: SynaestheticMeta): void {
+    const row = this.getVideoRow(id)
+    if (!row) return
+    const existingTags = JSON.parse(row.tags_json) as string[]
+    const mergedTags = [...new Set([...existingTags, ...meta.tags])]
+    this.db
+      .query("UPDATE videos SET meta_json = ?1, tags_json = ?2 WHERE id = ?3")
+      .run(JSON.stringify(meta), JSON.stringify(mergedTags), id)
+    // Also mirror metadata onto all keyframes belonging to this video so frame searches match it
+    this.db
+      .query("UPDATE images SET meta_json = ?1 WHERE video_id = ?2")
+      .run(JSON.stringify(meta), id)
   }
 
   async indexLocalFile(opts: {
@@ -299,6 +458,8 @@ export class VisualIndex {
     tags?: string[]
     sourceUrl?: string
     pageUrl?: string
+    videoId?: string
+    timestampSec?: number
   }): Promise<ReferenceItem | null> {
     if (!existsSync(opts.filePath)) return null
     const thumbPath = join(this.thumbsRoot, `${hashId(opts.id)}.webp`)
@@ -325,6 +486,8 @@ export class VisualIndex {
       tags_json: JSON.stringify(tags),
       source_url: opts.sourceUrl ?? null,
       page_url: opts.pageUrl ?? null,
+      video_id: opts.videoId ?? null,
+      timestamp_sec: opts.timestampSec ?? null,
       thumb_path: thumbPath,
     })
 
