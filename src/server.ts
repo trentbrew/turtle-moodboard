@@ -7,7 +7,8 @@ import { ArenaAdapter } from "./lib/sources/arena"
 import { SameEnergyAdapter } from "./lib/sources/same-energy"
 import type { VisualSourceAdapter } from "./lib/sources/types"
 import { MoodboardStore } from "./lib/trellis-store"
-import type { MoodboardDoc, ReferenceItem, ReferenceSource } from "./lib/types"
+import type { MoodboardDoc, ReferenceItem, ReferenceSource, VisionStatus } from "./lib/types"
+import { imageFileToJpegBase64, readAvailableMemMb, VisionAnalyzer } from "./lib/vision-analyzer"
 import { VisualIndex } from "./lib/visual-index"
 import {
   API_VERSION,
@@ -54,6 +55,7 @@ async function serveStatic(distRoot: string, pathname: string): Promise<Response
 export interface ServerDeps {
   index?: VisualIndex
   store?: MoodboardStore
+  vision?: VisionAnalyzer
   adapters?: VisualSourceAdapter[]
   distRoot?: string
   uploadsRoot?: string
@@ -63,10 +65,61 @@ export interface ServerDeps {
 export function createRequestHandler(deps: ServerDeps = {}) {
   const index = deps.index ?? new VisualIndex()
   const store = deps.store ?? new MoodboardStore()
+  const vision = deps.vision ?? new VisionAnalyzer()
   const adapters = deps.adapters ?? [new ArenaAdapter(), new SameEnergyAdapter()]
   const distRoot = deps.distRoot ?? distDir()
   const uploadRoot = deps.uploadsRoot ?? uploadsDir()
   const serverPort = deps.port ?? port
+
+  let batchRunning = false
+  let batchCancel = false
+  let batchDone = 0
+  let batchTotal = 0
+  let visionLastError: string | null = null
+
+  async function buildVisionStatus(): Promise<VisionStatus> {
+    const ollama = await vision.inspectOllama()
+    return {
+      ollamaReachable: ollama.reachable,
+      availableMemMb: readAvailableMemMb(),
+      models: ollama.models,
+      selectedModel: ollama.selectedModel,
+      loadedModels: ollama.loadedModels,
+      analyzedCount: index.getAnalyzedCount(),
+      batchRunning,
+      batchDone,
+      batchTotal,
+      lastError: visionLastError,
+    }
+  }
+
+  async function resolveImageBase64(id?: string, imageUrl?: string): Promise<{ base64: string; palette: string[] } | null> {
+    if (id) {
+      const row = index.getById(id)
+      if (row) {
+        const src = row.thumb_path && existsSync(row.thumb_path) ? row.thumb_path : row.path_or_url
+        if (!/^https?:\/\//i.test(src) && existsSync(src)) {
+          const base64 = await imageFileToJpegBase64(src)
+          if (base64) {
+            return { base64, palette: JSON.parse(row.palette_json) as string[] }
+          }
+        }
+      }
+    }
+    if (imageUrl && /^https?:\/\//i.test(imageUrl)) {
+      const res = await fetch(imageUrl, { signal: AbortSignal.timeout(6000) })
+      if (!res.ok) return null
+      const bytes = new Uint8Array(await res.arrayBuffer())
+      await mkdir(uploadRoot, { recursive: true })
+      const tmp = join(uploadRoot, `vision-${createHash("sha256").update(imageUrl).digest("hex").slice(0, 12)}.img`)
+      await writeFile(tmp, bytes)
+      const base64 = await imageFileToJpegBase64(tmp)
+      if (!base64) return null
+      const palette = await index.extractPaletteFromPath(tmp)
+      return { base64, palette }
+    }
+    return null
+  }
 
   return async function handleRequest(req: Request): Promise<Response> {
     const url = new URL(req.url)
@@ -320,6 +373,116 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     if (url.pathname === "/api/styleguides" && req.method === "GET") {
       const styleguides = await store.listStyleGuides()
       return Response.json({ ok: true, styleguides }, { headers: { "cache-control": "no-store" } })
+    }
+
+    if (url.pathname === "/api/vision/status" && req.method === "GET") {
+      return Response.json(
+        { ok: true, status: await buildVisionStatus() },
+        { headers: { "cache-control": "no-store" } },
+      )
+    }
+
+    if (url.pathname === "/api/vision/analyze" && req.method === "POST") {
+      let body: { id?: string; imageUrl?: string; model?: string; force?: boolean }
+      try {
+        body = (await req.json()) as { id?: string; imageUrl?: string; model?: string; force?: boolean }
+      } catch {
+        return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
+      }
+      if (body.id && !body.force) {
+        const existing = index.getById(body.id)
+        if (existing?.meta_json) {
+          return Response.json({
+            ok: true,
+            meta: JSON.parse(existing.meta_json),
+            cached: true,
+            status: await buildVisionStatus(),
+          })
+        }
+      }
+      const img = await resolveImageBase64(body.id, body.imageUrl)
+      if (!img) {
+        return Response.json({ ok: false, error: "could not load image for analysis" }, { status: 400 })
+      }
+      try {
+        visionLastError = null
+        const meta = await vision.analyzeBase64({
+          imageBase64: img.base64,
+          model: body.model,
+          paletteHint: img.palette,
+        })
+        if (body.id) index.setMeta(body.id, meta)
+        return Response.json({ ok: true, meta, cached: false, status: await buildVisionStatus() })
+      } catch (err) {
+        visionLastError = err instanceof Error ? err.message : "analysis failed"
+        return Response.json(
+          { ok: false, error: visionLastError, status: await buildVisionStatus() },
+          { status: 502 },
+        )
+      }
+    }
+
+    if (url.pathname === "/api/vision/batch" && req.method === "POST") {
+      if (batchRunning) {
+        return Response.json({ ok: true, alreadyRunning: true, status: await buildVisionStatus() })
+      }
+      let limit = 5
+      let model: string | undefined
+      try {
+        const body = (await req.json()) as { limit?: number; model?: string }
+        if (typeof body?.limit === "number") limit = Math.min(20, Math.max(1, Math.round(body.limit)))
+        if (typeof body?.model === "string" && body.model.trim()) model = body.model.trim()
+      } catch {}
+
+      const rows = index.listUnanalyzedRows(limit)
+      batchRunning = true
+      batchCancel = false
+      batchDone = 0
+      batchTotal = rows.length
+      visionLastError = null
+
+      void (async () => {
+        try {
+          for (const row of rows) {
+            if (batchCancel) break
+            const img = await resolveImageBase64(row.id)
+            if (!img) {
+              batchDone++
+              continue
+            }
+            const meta = await vision.analyzeBase64({
+              imageBase64: img.base64,
+              model,
+              paletteHint: img.palette,
+            })
+            index.setMeta(row.id, meta)
+            batchDone++
+          }
+        } catch (err) {
+          visionLastError = err instanceof Error ? err.message : "batch paused"
+        } finally {
+          batchRunning = false
+        }
+      })()
+
+      return Response.json({ ok: true, started: rows.length, status: await buildVisionStatus() })
+    }
+
+    if (url.pathname === "/api/vision/stop" && req.method === "POST") {
+      batchCancel = true
+      return Response.json({ ok: true, status: await buildVisionStatus() })
+    }
+
+    if (url.pathname === "/api/vision/unload" && req.method === "POST") {
+      let model: string | undefined
+      try {
+        const body = (await req.json()) as { model?: string }
+        if (typeof body?.model === "string" && body.model.trim()) model = body.model.trim()
+      } catch {}
+      const info = await vision.inspectOllama()
+      const targets = model ? [model] : info.loadedModels
+      await Promise.all(targets.map((m) => vision.unloadModel(m)))
+      return Response.json({ ok: true, unloaded: targets, status: await buildVisionStatus() })
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") {

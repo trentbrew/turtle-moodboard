@@ -12,7 +12,7 @@ import {
   SIGNATURE_DIM,
 } from "./color-signature"
 import { GraphdClient } from "./graphd-client"
-import type { IndexStatus, ReferenceItem, ReferenceSource } from "./types"
+import type { IndexStatus, ReferenceItem, ReferenceSource, SynaestheticMeta } from "./types"
 
 export interface IndexedImageRow {
   id: string
@@ -26,6 +26,7 @@ export interface IndexedImageRow {
   hist_f32: Uint8Array
   clip_f32: Uint8Array | null
   tags_json: string
+  meta_json: string | null
   thumb_path: string | null
   indexed_at: string
 }
@@ -138,12 +139,19 @@ export class VisualIndex {
         hist_f32 BLOB NOT NULL,
         clip_f32 BLOB,
         tags_json TEXT NOT NULL DEFAULT '[]',
+        meta_json TEXT,
         thumb_path TEXT,
         indexed_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_images_source ON images(source);
       CREATE INDEX IF NOT EXISTS idx_images_mtime ON images(mtime DESC);
     `)
+
+    // Safe migration for existing SQLite databases created prior to meta_json
+    const cols = this.db.query("PRAGMA table_info(images)").all() as Array<{ name: string }>
+    if (!cols.some((c) => c.name === "meta_json")) {
+      this.db.run("ALTER TABLE images ADD COLUMN meta_json TEXT;")
+    }
   }
 
   close(): void {
@@ -169,10 +177,10 @@ export class VisualIndex {
     }
   }
 
-  upsertRow(row: Omit<IndexedImageRow, "indexed_at"> & { indexed_at?: string }): void {
+  upsertRow(row: Omit<IndexedImageRow, "indexed_at" | "meta_json"> & { meta_json?: string | null; indexed_at?: string }): void {
     const stmt = this.db.query(`
-      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, thumb_path, indexed_at)
-      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, meta_json, thumb_path, indexed_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
       ON CONFLICT(id) DO UPDATE SET
         source = excluded.source,
         path_or_url = excluded.path_or_url,
@@ -184,6 +192,7 @@ export class VisualIndex {
         hist_f32 = excluded.hist_f32,
         clip_f32 = COALESCE(excluded.clip_f32, images.clip_f32),
         tags_json = excluded.tags_json,
+        meta_json = COALESCE(excluded.meta_json, images.meta_json),
         thumb_path = excluded.thumb_path,
         indexed_at = excluded.indexed_at
     `)
@@ -199,6 +208,7 @@ export class VisualIndex {
       row.hist_f32,
       row.clip_f32,
       row.tags_json,
+      row.meta_json ?? null,
       row.thumb_path,
       row.indexed_at ?? new Date().toISOString(),
     )
@@ -208,9 +218,36 @@ export class VisualIndex {
     return (this.db.query("SELECT * FROM images WHERE id = ?1").get(id) as IndexedImageRow | null) ?? null
   }
 
+  setMeta(id: string, meta: SynaestheticMeta): void {
+    const existing = this.getById(id)
+    if (!existing) return
+    const existingTags = JSON.parse(existing.tags_json) as string[]
+    const mergedTags = [...new Set([...existingTags, ...meta.tags])]
+    this.db
+      .query("UPDATE images SET meta_json = ?1, tags_json = ?2 WHERE id = ?3")
+      .run(JSON.stringify(meta), JSON.stringify(mergedTags), id)
+  }
+
+  getAnalyzedCount(): number {
+    const row = this.db.query("SELECT COUNT(*) AS n FROM images WHERE meta_json IS NOT NULL").get() as { n: number }
+    return row?.n ?? 0
+  }
+
+  listUnanalyzedRows(limit = 5): IndexedImageRow[] {
+    return this.db
+      .query("SELECT * FROM images WHERE meta_json IS NULL ORDER BY mtime DESC LIMIT ?1")
+      .all(limit) as IndexedImageRow[]
+  }
+
   rowToReferenceItem(row: IndexedImageRow, score?: number, similarityReason?: string): ReferenceItem {
     const palette = JSON.parse(row.palette_json) as string[]
     const tags = JSON.parse(row.tags_json) as string[]
+    let meta: SynaestheticMeta | undefined
+    if (row.meta_json) {
+      try {
+        meta = JSON.parse(row.meta_json) as SynaestheticMeta
+      } catch {}
+    }
     const isRemote = /^https?:\/\//i.test(row.path_or_url)
     return {
       id: row.id,
@@ -224,6 +261,7 @@ export class VisualIndex {
       height: row.height || undefined,
       palette,
       tags,
+      meta,
       score,
       similarityReason,
     }
@@ -440,7 +478,7 @@ export class VisualIndex {
       }
 
       if (textTokens.length > 0) {
-        const hay = `${row.title} ${row.path_or_url} ${row.tags_json}`.toLowerCase()
+        const hay = `${row.title} ${row.path_or_url} ${row.tags_json} ${row.meta_json ?? ""}`.toLowerCase()
         let hits = 0
         for (const tok of textTokens) {
           if (hay.includes(tok)) hits++

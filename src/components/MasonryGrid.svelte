@@ -65,6 +65,8 @@
             <div class="overlay-bottom">
               {#if item.similarityReason}
                 <div class="reason">{item.similarityReason}</div>
+              {:else if item.meta}
+                <div class="reason">{item.meta.mood} · {item.meta.synaesthesia.keySignature}</div>
               {/if}
               <div class="overlay-actions">
                 <button

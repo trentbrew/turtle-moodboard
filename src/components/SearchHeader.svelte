@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { IndexStatus, ReferenceItem, ReferenceSource } from "../lib/types"
+  import type { IndexStatus, ReferenceItem, ReferenceSource, VisionStatus } from "../lib/types"
 
   export type SourceFilter = "all" | ReferenceSource
 
@@ -9,6 +9,8 @@
     paletteFilter: string[]
     similarTarget: ReferenceItem | null
     indexStatus: IndexStatus | null
+    visionStatus: VisionStatus | null
+    selectedVisionModel: string
     syncing: boolean
     semanticBusy: boolean
     boardCount: number
@@ -21,6 +23,11 @@
     onClearSimilar: () => void
     onSyncIndex: () => void
     onRunSemantic: () => void
+    onSelectVisionModel: (model: string) => void
+    onStartVisionBatch: (limit: number) => void
+    onStopVisionBatch: () => void
+    onUnloadVision: () => void
+    onRefreshVision: () => void
     onAddUrl: () => void
     onUploadClick: () => void
     onOpenBoard: () => void
@@ -32,6 +39,8 @@
     paletteFilter,
     similarTarget,
     indexStatus,
+    visionStatus,
+    selectedVisionModel,
     syncing,
     semanticBusy,
     boardCount,
@@ -44,12 +53,18 @@
     onClearSimilar,
     onSyncIndex,
     onRunSemantic,
+    onSelectVisionModel,
+    onStartVisionBatch,
+    onStopVisionBatch,
+    onUnloadVision,
+    onRefreshVision,
     onAddUrl,
     onUploadClick,
     onOpenBoard,
   }: Props = $props()
 
   let colorInput = $state("#2A9D8F")
+  let visionOpen = $state(false)
 
   const SOURCES: ReadonlyArray<{ id: SourceFilter; label: string }> = [
     { id: "local", label: "Local" },
@@ -175,6 +190,94 @@
           {semanticBusy ? "Embedding..." : "Embed Vibe (CLIP)"}
         </button>
       {/if}
+
+      <div class="vision-wrap">
+        <button
+          type="button"
+          class="mini-btn vision-trigger"
+          onclick={() => {
+            visionOpen = !visionOpen
+            if (visionOpen) onRefreshVision()
+          }}
+          title="Ollama synaesthetic metadata & RAM controls"
+        >
+          <span
+            class="mem-dot"
+            class:loaded={(visionStatus?.loadedModels.length ?? 0) > 0}
+            class:busy={visionStatus?.batchRunning}
+          ></span>
+          {#if visionStatus?.batchRunning}
+            Vibe {visionStatus.batchDone}/{visionStatus.batchTotal}
+          {:else if (visionStatus?.loadedModels.length ?? 0) > 0}
+            Ollama Loaded
+          {:else}
+            Ollama Vibe ({visionStatus?.analyzedCount ?? 0})
+          {/if}
+        </button>
+
+        {#if visionOpen}
+          <div class="vision-popover" role="dialog" aria-label="Ollama vision controls">
+            <div class="vp-row">
+              <strong>Synaesthetic Metadata</strong>
+              {#if visionStatus?.availableMemMb != null}
+                <span class="ram-pill">
+                  {(visionStatus.availableMemMb / 1024).toFixed(1)} GiB free
+                </span>
+              {/if}
+            </div>
+
+            {#if !visionStatus?.ollamaReachable}
+              <p class="vp-note">Ollama not reachable on <code>127.0.0.1:11434</code>.</p>
+            {:else}
+              <label class="vp-field">
+                <span>Vision Model (30s auto-unload · 2 threads)</span>
+                <select
+                  value={selectedVisionModel}
+                  onchange={(e) => onSelectVisionModel(e.currentTarget.value)}
+                >
+                  {#each visionStatus.models as m}
+                    <option value={m.name}>
+                      {m.name} ({m.sizeGb} GB){m.loaded ? " · loaded" : ""}
+                    </option>
+                  {/each}
+                </select>
+              </label>
+
+              {@const activeInfo = visionStatus.models.find((m) => m.name === selectedVisionModel)}
+              {#if activeInfo?.warning}
+                <p class="vp-warn">{activeInfo.warning}</p>
+              {/if}
+
+              {#if visionStatus.lastError}
+                <p class="vp-err">{visionStatus.lastError}</p>
+              {/if}
+
+              <div class="vp-actions">
+                {#if visionStatus.batchRunning}
+                  <button type="button" class="mini-btn warn" onclick={onStopVisionBatch}>
+                    Stop Batch ({visionStatus.batchDone}/{visionStatus.batchTotal})
+                  </button>
+                {:else}
+                  <button type="button" class="mini-btn solid" onclick={() => onStartVisionBatch(5)}>
+                    Analyze Next 5
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="mini-btn"
+                  disabled={(visionStatus.loadedModels.length ?? 0) === 0}
+                  onclick={onUnloadVision}
+                >
+                  Unload RAM
+                </button>
+              </div>
+              <p class="vp-tip">
+                Tip: <code>ollama pull moondream</code> (~1.7 GB) runs 5× lighter on 15 GiB RAM.
+              </p>
+            {/if}
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
 </header>
@@ -388,5 +491,114 @@
   .mini-btn:disabled {
     opacity: 0.45;
     cursor: default;
+  }
+
+  .vision-wrap {
+    position: relative;
+  }
+
+  .vision-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .mem-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--muted);
+  }
+
+  .mem-dot.loaded {
+    background: #f59e0b;
+  }
+
+  .mem-dot.busy {
+    background: #38bdf8;
+  }
+
+  .vision-popover {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 8px);
+    z-index: 30;
+    width: 310px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    padding: 0.75rem;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .vp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.8rem;
+  }
+
+  .ram-pill {
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    padding: 0.14rem 0.45rem;
+    border-radius: 999px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+
+  .vp-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.72rem;
+    color: var(--muted);
+  }
+
+  .vp-field select {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 0.35rem 0.5rem;
+    font-size: 0.76rem;
+    color: var(--fg);
+  }
+
+  .vp-actions {
+    display: flex;
+    gap: 0.45rem;
+  }
+
+  .mini-btn.solid {
+    background: var(--fg);
+    color: var(--bg);
+    border-color: transparent;
+    font-weight: 700;
+  }
+
+  .mini-btn.warn {
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+  }
+
+  .vp-note,
+  .vp-tip,
+  .vp-warn,
+  .vp-err {
+    margin: 0;
+    font-size: 0.72rem;
+    line-height: 1.4;
+    color: var(--muted);
+  }
+
+  .vp-warn {
+    color: #fde68a;
+  }
+
+  .vp-err {
+    color: #fca5a5;
   }
 </style>

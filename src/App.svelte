@@ -11,6 +11,8 @@
     PinnedReference,
     ReferenceItem,
     StyleGuideSummary,
+    SynaestheticMeta,
+    VisionStatus,
   } from "./lib/types"
 
   const PALETTE_URL = "http://127.0.0.1:19556"
@@ -38,9 +40,13 @@
   let warnings = $state<string[]>([])
 
   let indexStatus = $state<IndexStatus | null>(null)
+  let visionStatus = $state<VisionStatus | null>(null)
+  let selectedVisionModel = $state("")
   let syncing = $state(false)
   let semanticBusy = $state(false)
   let extracting = $state(false)
+  let analyzing = $state(false)
+  let batchPollTimer: ReturnType<typeof setInterval> | null = null
 
   let inspected = $state<ReferenceItem | null>(null)
   let similarNearby = $state<ReferenceItem[]>([])
@@ -321,6 +327,99 @@
     }
   }
 
+  async function refreshVisionStatus() {
+    try {
+      const res = await fetch("/api/vision/status")
+      const data = (await res.json()) as { ok?: boolean; status?: VisionStatus }
+      if (res.ok && data.ok && data.status) {
+        visionStatus = data.status
+        if (!selectedVisionModel && data.status.selectedModel) {
+          selectedVisionModel = data.status.selectedModel
+        }
+        if (!data.status.batchRunning && batchPollTimer) {
+          clearInterval(batchPollTimer)
+          batchPollTimer = null
+          void runSearch(false)
+        }
+      }
+    } catch {}
+  }
+
+  async function analyzeVibe(item: ReferenceItem, force = false) {
+    analyzing = true
+    try {
+      const res = await fetch("/api/vision/analyze", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id: item.id,
+          imageUrl: item.imageUrl,
+          model: selectedVisionModel || undefined,
+          force,
+        }),
+      })
+      const data = (await res.json()) as {
+        ok?: boolean
+        meta?: SynaestheticMeta
+        status?: VisionStatus
+        error?: string
+      }
+      if (data.status) visionStatus = data.status
+      if (res.ok && data.ok && data.meta) {
+        const updated = {
+          ...item,
+          meta: data.meta,
+          tags: [...new Set([...item.tags, ...data.meta.tags])],
+        }
+        if (inspected?.id === item.id) inspected = updated
+        items = items.map((r) => (r.id === item.id ? updated : r))
+        board = {
+          ...board,
+          items: board.items.map((p) => (p.id === item.id ? { ...p, meta: data.meta } : p)),
+        }
+        showToast("Generated synaesthetic metadata")
+      } else {
+        showToast(data.error ?? "Vision analysis failed")
+      }
+    } finally {
+      analyzing = false
+    }
+  }
+
+  async function startVisionBatch(limit = 5) {
+    const res = await fetch("/api/vision/batch", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ limit, model: selectedVisionModel || undefined }),
+    })
+    const data = (await res.json()) as { ok?: boolean; status?: VisionStatus }
+    if (data.status) visionStatus = data.status
+    if (!batchPollTimer) {
+      batchPollTimer = setInterval(() => {
+        void refreshVisionStatus()
+      }, 2500)
+    }
+    showToast(`Analyzing up to ${limit} images sequentially`)
+  }
+
+  async function stopVisionBatch() {
+    const res = await fetch("/api/vision/stop", { method: "POST" })
+    const data = (await res.json()) as { status?: VisionStatus }
+    if (data.status) visionStatus = data.status
+    showToast("Stopping batch after current image")
+  }
+
+  async function unloadVision() {
+    const res = await fetch("/api/vision/unload", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    })
+    const data = (await res.json()) as { status?: VisionStatus }
+    if (data.status) visionStatus = data.status
+    showToast("Unloaded Ollama model from RAM")
+  }
+
   onMount(() => {
     const urlParams = new URLSearchParams(window.location.search)
     const pal = urlParams.get("palette")
@@ -332,8 +431,13 @@
     if (qParam) query = qParam
 
     void refreshStatus()
+    void refreshVisionStatus()
     void refreshBoardsAndGuides()
     void runSearch(false)
+
+    return () => {
+      if (batchPollTimer) clearInterval(batchPollTimer)
+    }
   })
 </script>
 
@@ -370,6 +474,8 @@
     {paletteFilter}
     {similarTarget}
     {indexStatus}
+    {visionStatus}
+    {selectedVisionModel}
     {syncing}
     {semanticBusy}
     boardCount={board.items.length}
@@ -396,6 +502,11 @@
     }}
     onSyncIndex={syncLocalIndex}
     onRunSemantic={runSemanticPass}
+    onSelectVisionModel={(m) => (selectedVisionModel = m)}
+    onStartVisionBatch={startVisionBatch}
+    onStopVisionBatch={stopVisionBatch}
+    onUnloadVision={unloadVision}
+    onRefreshVision={refreshVisionStatus}
     onAddUrl={() => (urlModalOpen = true)}
     onUploadClick={() => fileInputEl?.click()}
     onOpenBoard={() => {
@@ -442,7 +553,16 @@
       similarItems={similarNearby}
       pinned={pinnedIds.has(inspected.id)}
       {extracting}
+      {analyzing}
       onExtractPalette={extractPaletteForItem}
+      onAnalyzeVibe={analyzeVibe}
+      onSearchTerm={(term) => {
+        query = term
+        similarTarget = null
+        inspected = null
+        source = "local"
+        void runSearch(false)
+      }}
       onTogglePin={togglePin}
       onFindSimilar={(item) => {
         similarTarget = item

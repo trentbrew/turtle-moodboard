@@ -6,7 +6,10 @@
     similarItems: ReferenceItem[]
     pinned: boolean
     extracting: boolean
+    analyzing: boolean
     onExtractPalette: (item: ReferenceItem) => void
+    onAnalyzeVibe: (item: ReferenceItem, force?: boolean) => void
+    onSearchTerm: (term: string) => void
     onTogglePin: (item: ReferenceItem) => void
     onFindSimilar: (item: ReferenceItem) => void
     onInspect: (item: ReferenceItem) => void
@@ -21,7 +24,10 @@
     similarItems,
     pinned,
     extracting,
+    analyzing,
     onExtractPalette,
+    onAnalyzeVibe,
+    onSearchTerm,
     onTogglePin,
     onFindSimilar,
     onInspect,
@@ -106,6 +112,70 @@
               Open in Turtle Palette ↗
             </button>
           </div>
+        {/if}
+      </section>
+
+      <section class="vibe-sec">
+        <div class="sec-head">
+          <strong>Synaesthetic Profile</strong>
+          <button
+            type="button"
+            class="mini-btn"
+            disabled={analyzing}
+            onclick={() => onAnalyzeVibe(item, Boolean(item.meta))}
+          >
+            {analyzing ? "Analyzing..." : item.meta ? "Re-analyze" : "Analyze Vibe"}
+          </button>
+        </div>
+
+        {#if item.meta}
+          <p class="vibe-desc">{item.meta.description}</p>
+
+          <div class="syn-grid">
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.mood)}>
+              <span>Mood</span>
+              <strong>{item.meta.mood}</strong>
+            </button>
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.synaesthesia.keySignature)}>
+              <span>Key & Tempo</span>
+              <strong>{item.meta.synaesthesia.keySignature} · {item.meta.synaesthesia.tempo}</strong>
+            </button>
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.synaesthesia.sonicProfile)}>
+              <span>Sonic Texture</span>
+              <strong>{item.meta.synaesthesia.sonicProfile}</strong>
+            </button>
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.lighting)}>
+              <span>Lighting</span>
+              <strong>{item.meta.lighting}</strong>
+            </button>
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.synaesthesia.temperature)}>
+              <span>Temp & Weight</span>
+              <strong>{item.meta.synaesthesia.temperature} · {item.meta.synaesthesia.tactileWeight}</strong>
+            </button>
+            <button type="button" class="syn-card" onclick={() => onSearchTerm(item.meta!.synaesthesia.season)}>
+              <span>Season & Feel</span>
+              <strong>{item.meta.synaesthesia.season} · {item.meta.feeling}</strong>
+            </button>
+          </div>
+
+          <div class="chip-wrap">
+            {#each item.meta.textures as tex}
+              <button type="button" class="vibe-chip" onclick={() => onSearchTerm(tex)}>
+                {tex}
+              </button>
+            {/each}
+            {#each item.meta.tags as tag}
+              <button type="button" class="vibe-chip muted" onclick={() => onSearchTerm(tag)}>
+                #{tag}
+              </button>
+            {/each}
+          </div>
+          <div class="model-foot">Analyzed by {item.meta.model}</div>
+        {:else}
+          <p class="vibe-hint">
+            Runs on-demand local Ollama vision analysis (320px thumbnail, auto-unloads after 30s) to
+            generate description, textures, mood, and synaesthetic key/sonic cues.
+          </p>
         {/if}
       </section>
 
@@ -247,10 +317,87 @@
   }
 
   .palette-sec,
+  .vibe-sec,
   .nearby-sec {
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
+  }
+
+  .vibe-sec {
+    border-top: 1px solid var(--border);
+    padding-top: 0.75rem;
+  }
+
+  .vibe-desc {
+    margin: 0;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    color: var(--fg);
+  }
+
+  .vibe-hint {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+
+  .syn-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 0.45rem;
+  }
+
+  .syn-card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 0.42rem 0.55rem;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .syn-card:hover {
+    border-color: var(--border-strong);
+  }
+
+  .syn-card span {
+    font-family: var(--font-mono);
+    font-size: 0.65rem;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .syn-card strong {
+    font-size: 0.76rem;
+    font-weight: 600;
+  }
+
+  .chip-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .vibe-chip {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 0.16rem 0.52rem;
+    font-size: 0.72rem;
+  }
+
+  .vibe-chip.muted {
+    color: var(--muted);
+  }
+
+  .model-foot {
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    color: var(--muted);
   }
 
   .sec-head {

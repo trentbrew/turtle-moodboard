@@ -1,5 +1,46 @@
 export type ReferenceSource = "local" | "upload" | "url" | "arena" | "same-energy"
 
+export interface SynaestheticMeta {
+  description: string
+  mood: string
+  feeling: string
+  textures: string[]
+  lighting: string
+  synaesthesia: {
+    keySignature: string
+    tempo: string
+    sonicProfile: string
+    temperature: string
+    tactileWeight: string
+    season: string
+  }
+  tags: string[]
+  model: string
+  analyzedAt: string
+}
+
+export interface OllamaModelInfo {
+  name: string
+  sizeBytes: number
+  sizeGb: number
+  loaded: boolean
+  recommended: boolean
+  warning?: string
+}
+
+export interface VisionStatus {
+  ollamaReachable: boolean
+  availableMemMb: number | null
+  models: OllamaModelInfo[]
+  selectedModel: string | null
+  loadedModels: string[]
+  analyzedCount: number
+  batchRunning: boolean
+  batchDone: number
+  batchTotal: number
+  lastError: string | null
+}
+
 export interface ReferenceItem {
   id: string
   source: ReferenceSource
@@ -13,6 +54,7 @@ export interface ReferenceItem {
   height?: number
   palette: string[]
   tags: string[]
+  meta?: SynaestheticMeta
   score?: number
   similarityReason?: string
 }
