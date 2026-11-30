@@ -1,0 +1,278 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
+import { boardsFile } from "../paths"
+import { synthesizeBoardPalette } from "./color-signature"
+import type { MoodboardDoc, StyleGuideSummary } from "./types"
+
+export interface HubTarget {
+  url: string
+  apiKey?: string
+}
+
+export type StorageSource = "trellis-hub" | "local"
+
+export function resolveHub(env = process.env): HubTarget | null {
+  if (env.TRELLIS_HUB_URL) return { url: env.TRELLIS_HUB_URL, apiKey: env.TRELLIS_HUB_API_KEY }
+  const dataHome = env.XDG_DATA_HOME || join(homedir(), ".local", "share")
+  const dir = env.TRELLIS_HUB_DIR || join(dataHome, "trellis", "hub")
+  try {
+    const cfg = JSON.parse(readFileSync(join(dir, ".trellis-db.json"), "utf8")) as {
+      url?: string
+      port?: number
+      apiKey?: string
+    }
+    const url = cfg.url ?? (cfg.port ? `http://127.0.0.1:${cfg.port}` : null)
+    return url ? { url, apiKey: cfg.apiKey } : null
+  } catch {
+    return null
+  }
+}
+
+export function slugifyMoodboardId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+  return `moodboard:${slug || "untitled"}`
+}
+
+export function normalizeBoardId(id: string): string {
+  const clean = id.trim()
+  if (!clean) return slugifyMoodboardId("untitled")
+  return clean.startsWith("moodboard:") ? clean : slugifyMoodboardId(clean)
+}
+
+function hubHeaders(hub: HubTarget): Record<string, string> {
+  const h: Record<string, string> = {
+    accept: "application/json",
+    "content-type": "application/json",
+  }
+  if (hub.apiKey) h.authorization = `Bearer ${hub.apiKey}`
+  return h
+}
+
+function hubEntityToBoard(entity: {
+  id: string
+  attributes?: Record<string, unknown>
+  attrs?: Record<string, unknown>
+}): MoodboardDoc | null {
+  const attrs = (entity.attributes ?? entity.attrs ?? {}) as Record<string, unknown>
+  if (attrs.archived === true) return null
+  if (!Array.isArray(attrs.items)) return null
+  return {
+    id: entity.id,
+    name: typeof attrs.name === "string" ? attrs.name : entity.id.replace(/^moodboard:/, ""),
+    direction: typeof attrs.direction === "string" ? attrs.direction : "",
+    tags: Array.isArray(attrs.tags) ? attrs.tags.filter((t): t is string => typeof t === "string") : [],
+    linkedStyleGuideId: typeof attrs.linkedStyleGuideId === "string" ? attrs.linkedStyleGuideId : undefined,
+    items: attrs.items as MoodboardDoc["items"],
+    boardPalette: Array.isArray(attrs.boardPalette)
+      ? (attrs.boardPalette as string[])
+      : synthesizeBoardPalette((attrs.items as MoodboardDoc["items"]).map((i) => i.palette ?? [])),
+    updatedAt: typeof attrs.updatedAt === "string" ? attrs.updatedAt : new Date().toISOString(),
+  }
+}
+
+export class MoodboardStore {
+  private readonly storePath: string
+  private readonly hub: HubTarget | null
+  private readonly fetchImpl: typeof fetch
+
+  constructor(opts: { storePath?: string; hub?: HubTarget | null; fetchImpl?: typeof fetch } = {}) {
+    this.storePath = opts.storePath ?? boardsFile()
+    this.hub = opts.hub === undefined ? resolveHub() : opts.hub
+    this.fetchImpl = opts.fetchImpl ?? fetch
+  }
+
+  private readLocal(): Map<string, MoodboardDoc> {
+    if (!existsSync(this.storePath)) return new Map()
+    try {
+      const raw = JSON.parse(readFileSync(this.storePath, "utf8")) as MoodboardDoc[]
+      const map = new Map<string, MoodboardDoc>()
+      for (const doc of raw) {
+        if (doc?.id && Array.isArray(doc.items)) map.set(doc.id, doc)
+      }
+      return map
+    } catch {
+      return new Map()
+    }
+  }
+
+  private writeLocal(map: Map<string, MoodboardDoc>): void {
+    mkdirSync(dirname(this.storePath), { recursive: true })
+    const sorted = [...map.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    writeFileSync(this.storePath, JSON.stringify(sorted, null, 2), "utf8")
+  }
+
+  async listBoards(): Promise<{ docs: MoodboardDoc[]; source: StorageSource; hubConnected: boolean }> {
+    const merged = this.readLocal()
+    let hubConnected = false
+
+    if (this.hub) {
+      try {
+        const url = new URL(`${this.hub.url.replace(/\/$/, "")}/entities`)
+        url.searchParams.set("type", "Moodboard")
+        url.searchParams.set("limit", "100")
+        const res = await this.fetchImpl(url.toString(), {
+          headers: hubHeaders(this.hub),
+          signal: AbortSignal.timeout(1500),
+        })
+        if (res.ok) {
+          hubConnected = true
+          const body = (await res.json()) as {
+            entities?: Array<{ id: string; attributes?: Record<string, unknown>; attrs?: Record<string, unknown> }>
+          }
+          for (const ent of body.entities ?? []) {
+            const doc = hubEntityToBoard(ent)
+            if (doc) merged.set(doc.id, doc)
+          }
+          this.writeLocal(merged)
+        }
+      } catch {
+        hubConnected = false
+      }
+    }
+
+    const docs = [...merged.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    return {
+      docs,
+      source: hubConnected ? "trellis-hub" : "local",
+      hubConnected,
+    }
+  }
+
+  async saveBoard(input: MoodboardDoc): Promise<{ doc: MoodboardDoc; source: StorageSource; hubError?: string }> {
+    const boardPalette =
+      input.items.length > 0
+        ? synthesizeBoardPalette(input.items.map((i) => i.palette ?? []), 5)
+        : input.boardPalette
+
+    const doc: MoodboardDoc = {
+      ...input,
+      id: normalizeBoardId(input.id || input.name),
+      boardPalette,
+      updatedAt: new Date().toISOString(),
+    }
+
+    const local = this.readLocal()
+    local.set(doc.id, doc)
+    this.writeLocal(local)
+
+    if (!this.hub) return { doc, source: "local" }
+
+    const base = this.hub.url.replace(/\/$/, "")
+    const attrs = {
+      name: doc.name,
+      direction: doc.direction,
+      tags: doc.tags,
+      linkedStyleGuideId: doc.linkedStyleGuideId ?? null,
+      items: doc.items,
+      boardPalette: doc.boardPalette,
+      updatedAt: doc.updatedAt,
+      archived: false,
+    }
+
+    try {
+      const put = await this.fetchImpl(`${base}/entities/${encodeURIComponent(doc.id)}`, {
+        method: "PUT",
+        headers: hubHeaders(this.hub),
+        body: JSON.stringify(attrs),
+        signal: AbortSignal.timeout(2000),
+      })
+      if (put.ok) return { doc, source: "trellis-hub" }
+
+      if (put.status === 404) {
+        const post = await this.fetchImpl(`${base}/entities`, {
+          method: "POST",
+          headers: hubHeaders(this.hub),
+          body: JSON.stringify({ id: doc.id, type: "Moodboard", attributes: attrs }),
+          signal: AbortSignal.timeout(2000),
+        })
+        if (post.ok) return { doc, source: "trellis-hub" }
+        return { doc, source: "local", hubError: `hub POST ${post.status}` }
+      }
+      return { doc, source: "local", hubError: `hub PUT ${put.status}` }
+    } catch (err) {
+      return {
+        doc,
+        source: "local",
+        hubError: err instanceof Error ? err.message : "hub unreachable",
+      }
+    }
+  }
+
+  async removeBoard(id: string): Promise<{ ok: boolean; source: StorageSource }> {
+    const norm = normalizeBoardId(id)
+    const local = this.readLocal()
+    local.delete(norm)
+    this.writeLocal(local)
+
+    if (!this.hub) return { ok: true, source: "local" }
+    const base = this.hub.url.replace(/\/$/, "")
+    try {
+      const del = await this.fetchImpl(`${base}/entities/${encodeURIComponent(norm)}`, {
+        method: "DELETE",
+        headers: hubHeaders(this.hub),
+        signal: AbortSignal.timeout(1500),
+      })
+      if (del.ok || del.status === 404) return { ok: true, source: "trellis-hub" }
+      const put = await this.fetchImpl(`${base}/entities/${encodeURIComponent(norm)}`, {
+        method: "PUT",
+        headers: hubHeaders(this.hub),
+        body: JSON.stringify({ archived: true }),
+        signal: AbortSignal.timeout(1500),
+      })
+      return { ok: true, source: put.ok ? "trellis-hub" : "local" }
+    } catch {
+      return { ok: true, source: "local" }
+    }
+  }
+
+  /** Fetch StyleGuide entities created by turtle-palette from Trellis Hub or local fallback. */
+  async listStyleGuides(): Promise<StyleGuideSummary[]> {
+    const byId = new Map<string, StyleGuideSummary>()
+
+    // Also read turtle-palette's local cache as fallback
+    const xdg = process.env.XDG_STATE_HOME || join(homedir(), ".local", "state")
+    const paletteLocal = join(xdg, "turtleos", "palette", "styleguides.json")
+    if (existsSync(paletteLocal)) {
+      try {
+        const raw = JSON.parse(readFileSync(paletteLocal, "utf8")) as StyleGuideSummary[]
+        for (const sg of raw) {
+          if (sg?.id && Array.isArray(sg.swatches)) byId.set(sg.id, sg)
+        }
+      } catch {}
+    }
+
+    if (this.hub) {
+      try {
+        const url = new URL(`${this.hub.url.replace(/\/$/, "")}/entities`)
+        url.searchParams.set("type", "StyleGuide")
+        url.searchParams.set("limit", "100")
+        const res = await this.fetchImpl(url.toString(), {
+          headers: hubHeaders(this.hub),
+          signal: AbortSignal.timeout(1500),
+        })
+        if (res.ok) {
+          const body = (await res.json()) as {
+            entities?: Array<{ id: string; attributes?: Record<string, unknown>; attrs?: Record<string, unknown> }>
+          }
+          for (const ent of body.entities ?? []) {
+            const attrs = (ent.attributes ?? ent.attrs ?? {}) as Record<string, unknown>
+            if (attrs.archived === true || !Array.isArray(attrs.swatches)) continue
+            byId.set(ent.id, {
+              id: ent.id,
+              name: typeof attrs.name === "string" ? attrs.name : ent.id,
+              direction: typeof attrs.direction === "string" ? attrs.direction : undefined,
+              swatches: attrs.swatches as StyleGuideSummary["swatches"],
+            })
+          }
+        }
+      } catch {}
+    }
+
+    return [...byId.values()]
+  }
+}

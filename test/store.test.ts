@@ -1,0 +1,126 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { MoodboardStore } from "../src/lib/trellis-store"
+import type { MoodboardDoc } from "../src/lib/types"
+import { VisualIndex } from "../src/lib/visual-index"
+import { createRequestHandler } from "../src/server"
+
+const tempDirs: string[] = []
+
+function makeTempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "turtle-moodboard-store-"))
+  tempDirs.push(dir)
+  return dir
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true })
+  }
+})
+
+function makeBoard(id = "moodboard:brutalist-warm"): MoodboardDoc {
+  return {
+    id,
+    name: "Brutalist Warm",
+    direction: "Sunlit raw concrete + oxidized copper",
+    tags: ["architecture", "tactile"],
+    linkedStyleGuideId: "styleguide:starter-editorial",
+    items: [
+      {
+        id: "file:/ref1.png",
+        source: "local",
+        title: "ref1.png",
+        thumbUrl: "/api/thumb?id=file%3A%2Fref1.png",
+        imageUrl: "/api/raw?id=file%3A%2Fref1.png",
+        palette: ["#141619", "#F4F1EA", "#2A9D8F", "#E76F51", "#26323D"],
+        tags: ["concrete"],
+        note: "Key shadow tone",
+        pinnedAt: "2026-11-30T00:00:00.000Z",
+      },
+    ],
+    boardPalette: [],
+    updatedAt: "2026-11-30T00:00:00.000Z",
+  }
+}
+
+describe("MoodboardStore and HTTP server", () => {
+  test("persists locally when Trellis Hub is offline", async () => {
+    const dir = makeTempDir()
+    const store = new MoodboardStore({ storePath: join(dir, "boards.json"), hub: null })
+    const saved = await store.saveBoard(makeBoard())
+    expect(saved.source).toBe("local")
+    expect(saved.doc.boardPalette).toHaveLength(5)
+
+    const listed = await store.listBoards()
+    expect(listed.docs).toHaveLength(1)
+    expect(listed.hubConnected).toBe(false)
+
+    await store.removeBoard("moodboard:brutalist-warm")
+    expect((await store.listBoards()).docs).toHaveLength(0)
+  })
+
+  test("syncs Moodboard entities to Trellis Hub REST endpoints and serves API routes", async () => {
+    const dir = makeTempDir()
+    const entities = new Map<string, { id: string; type: string; attributes: Record<string, unknown> }>()
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? "GET"
+      if (url.pathname === "/entities" && method === "GET") {
+        const type = url.searchParams.get("type")
+        const matching = [...entities.values()].filter((e) => !type || e.type === type)
+        return Response.json({ entities: matching })
+      }
+      if (url.pathname.startsWith("/entities/") && method === "PUT") {
+        const id = decodeURIComponent(url.pathname.slice("/entities/".length))
+        const existing = entities.get(id)
+        if (!existing) return new Response("not found", { status: 404 })
+        existing.attributes = { ...existing.attributes, ...JSON.parse(String(init?.body ?? "{}")) }
+        return Response.json(existing)
+      }
+      if (url.pathname === "/entities" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          id: string
+          type: string
+          attributes: Record<string, unknown>
+        }
+        entities.set(body.id, body)
+        return Response.json(body, { status: 201 })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const store = new MoodboardStore({
+      storePath: join(dir, "boards.json"),
+      hub: { url: "http://127.0.0.1:4310" },
+      fetchImpl: fakeFetch,
+    })
+    const index = new VisualIndex({
+      dbPath: join(dir, "index.sqlite"),
+      thumbsRoot: join(dir, "thumbs"),
+      uploadsRoot: join(dir, "uploads"),
+    })
+
+    const handler = createRequestHandler({ index, store, adapters: [] })
+    const putRes = await handler(
+      new Request("http://127.0.0.1:19557/api/boards/moodboard%3Abrutalist-warm", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(makeBoard()),
+      }),
+    )
+    const putBody = (await putRes.json()) as { ok: boolean; source: string }
+    expect(putBody.ok).toBe(true)
+    expect(putBody.source).toBe("trellis-hub")
+    expect(entities.get("moodboard:brutalist-warm")?.type).toBe("Moodboard")
+
+    const listRes = await handler(new Request("http://127.0.0.1:19557/api/boards"))
+    const listBody = (await listRes.json()) as { ok: boolean; hubConnected: boolean; docs: MoodboardDoc[] }
+    expect(listBody.hubConnected).toBe(true)
+    expect(listBody.docs).toHaveLength(1)
+
+    index.close()
+  })
+})

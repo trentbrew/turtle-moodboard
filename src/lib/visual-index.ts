@@ -1,0 +1,477 @@
+import { Database } from "bun:sqlite"
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
+import { indexDbFile, packageRoot, thumbsDir, uploadsDir } from "../paths"
+import {
+  cosineSimilarity,
+  extractSignatureFromRgb,
+  normalizeHex,
+  paletteOverlapSimilarity,
+  paletteToSignatureVector,
+  SIGNATURE_DIM,
+} from "./color-signature"
+import { GraphdClient } from "./graphd-client"
+import type { IndexStatus, ReferenceItem, ReferenceSource } from "./types"
+
+export interface IndexedImageRow {
+  id: string
+  source: ReferenceSource
+  path_or_url: string
+  title: string
+  width: number
+  height: number
+  mtime: number
+  palette_json: string
+  hist_f32: Uint8Array
+  clip_f32: Uint8Array | null
+  tags_json: string
+  thumb_path: string | null
+  indexed_at: string
+}
+
+export interface SearchOptions {
+  query?: string
+  similarTo?: string
+  palette?: string[]
+  source?: "all" | ReferenceSource
+  limit?: number
+  offset?: number
+}
+
+function float32ToBytes(vec: Float32Array): Uint8Array {
+  return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
+}
+
+function bytesToFloat32(bytes: Uint8Array): Float32Array {
+  const copy = new Uint8Array(bytes.byteLength)
+  copy.set(bytes)
+  return new Float32Array(copy.buffer)
+}
+
+function hashId(input: string): string {
+  return createHash("sha256").update(input).digest("hex").slice(0, 16)
+}
+
+function derivePathTags(filePath: string): string[] {
+  const parts = filePath
+    .split("/")
+    .slice(-4)
+    .flatMap((seg) => seg.toLowerCase().split(/[^a-z0-9]+/))
+    .filter((tok) => tok.length >= 2 && !["home", "blobs", "pictures", "png", "jpg", "jpeg", "webp"].includes(tok))
+  return [...new Set(parts)].slice(0, 12)
+}
+
+async function runMagickRgb(filePath: string): Promise<{ rgb: Uint8Array; width: number; height: number } | null> {
+  // Extract 48x48 RGB bytes directly via ImageMagick
+  const proc = Bun.spawn(
+    ["magick", `${filePath}[0]`, "-auto-orient", "-thumbnail", "48x48!", "-colorspace", "sRGB", "-depth", "8", "rgb:-"],
+    { stdout: "pipe", stderr: "ignore" },
+  )
+  const buf = new Uint8Array(await new Response(proc.stdout).arrayBuffer())
+  const code = await proc.exited
+  if (code !== 0 || buf.length < 48 * 48 * 3) return null
+  return { rgb: buf.subarray(0, 48 * 48 * 3), width: 48, height: 48 }
+}
+
+async function generateThumbAndDims(
+  srcPath: string,
+  destPath: string,
+): Promise<{ width: number; height: number } | null> {
+  mkdirSync(dirname(destPath), { recursive: true })
+  // Query original dimensions cleanly first
+  const idProc = Bun.spawn(["magick", "identify", "-ping", "-format", "%w %h", `${srcPath}[0]`], {
+    stdout: "pipe",
+    stderr: "ignore",
+  })
+  const idOut = (await new Response(idProc.stdout).text()).trim()
+  await idProc.exited
+  const [wStr, hStr] = idOut.split(/\s+/)
+  const width = Number(wStr) || 0
+  const height = Number(hStr) || 0
+
+  const thumbProc = Bun.spawn(
+    ["magick", `${srcPath}[0]`, "-auto-orient", "-thumbnail", "360x360>", "-quality", "82", destPath],
+    { stdout: "ignore", stderr: "ignore" },
+  )
+  const code = await thumbProc.exited
+  if (code !== 0 || !existsSync(destPath)) return null
+  return { width: width || 360, height: height || 360 }
+}
+
+export class VisualIndex {
+  private readonly db: Database
+  private readonly thumbsRoot: string
+  private readonly uploadsRoot: string
+  private readonly graphd: GraphdClient
+  private indexing = false
+  private lastSyncedAt: string | null = null
+  private lastError: string | null = null
+  private totalCatalogImages = 0
+
+  constructor(opts: {
+    dbPath?: string
+    thumbsRoot?: string
+    uploadsRoot?: string
+    graphd?: GraphdClient
+  } = {}) {
+    const dbFile = opts.dbPath ?? indexDbFile()
+    mkdirSync(dirname(dbFile), { recursive: true })
+    this.thumbsRoot = opts.thumbsRoot ?? thumbsDir()
+    this.uploadsRoot = opts.uploadsRoot ?? uploadsDir()
+    mkdirSync(this.thumbsRoot, { recursive: true })
+    mkdirSync(this.uploadsRoot, { recursive: true })
+    this.graphd = opts.graphd ?? new GraphdClient()
+
+    this.db = new Database(dbFile)
+    this.db.run("PRAGMA journal_mode = WAL;")
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS images (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        path_or_url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        mtime INTEGER NOT NULL DEFAULT 0,
+        palette_json TEXT NOT NULL,
+        hist_f32 BLOB NOT NULL,
+        clip_f32 BLOB,
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        thumb_path TEXT,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_images_source ON images(source);
+      CREATE INDEX IF NOT EXISTS idx_images_mtime ON images(mtime DESC);
+    `)
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  getStatus(): IndexStatus {
+    const counts = this.db
+      .query(
+        "SELECT COUNT(*) AS total, SUM(CASE WHEN clip_f32 IS NOT NULL THEN 1 ELSE 0 END) AS sem FROM images",
+      )
+      .get() as { total: number; sem: number | null }
+
+    const workerExists = existsSync(join(packageRoot(), "scripts", "embed_worker.py"))
+    return {
+      totalCatalogImages: this.totalCatalogImages || counts.total,
+      indexedImages: counts.total,
+      semanticEmbeddings: counts.sem ?? 0,
+      semanticAvailable: workerExists && Boolean(Bun.which("uv")),
+      indexing: this.indexing,
+      lastSyncedAt: this.lastSyncedAt,
+      lastError: this.lastError,
+    }
+  }
+
+  upsertRow(row: Omit<IndexedImageRow, "indexed_at"> & { indexed_at?: string }): void {
+    const stmt = this.db.query(`
+      INSERT INTO images (id, source, path_or_url, title, width, height, mtime, palette_json, hist_f32, clip_f32, tags_json, thumb_path, indexed_at)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+      ON CONFLICT(id) DO UPDATE SET
+        source = excluded.source,
+        path_or_url = excluded.path_or_url,
+        title = excluded.title,
+        width = excluded.width,
+        height = excluded.height,
+        mtime = excluded.mtime,
+        palette_json = excluded.palette_json,
+        hist_f32 = excluded.hist_f32,
+        clip_f32 = COALESCE(excluded.clip_f32, images.clip_f32),
+        tags_json = excluded.tags_json,
+        thumb_path = excluded.thumb_path,
+        indexed_at = excluded.indexed_at
+    `)
+    stmt.run(
+      row.id,
+      row.source,
+      row.path_or_url,
+      row.title,
+      row.width,
+      row.height,
+      row.mtime,
+      row.palette_json,
+      row.hist_f32,
+      row.clip_f32,
+      row.tags_json,
+      row.thumb_path,
+      row.indexed_at ?? new Date().toISOString(),
+    )
+  }
+
+  getById(id: string): IndexedImageRow | null {
+    return (this.db.query("SELECT * FROM images WHERE id = ?1").get(id) as IndexedImageRow | null) ?? null
+  }
+
+  rowToReferenceItem(row: IndexedImageRow, score?: number, similarityReason?: string): ReferenceItem {
+    const palette = JSON.parse(row.palette_json) as string[]
+    const tags = JSON.parse(row.tags_json) as string[]
+    const isRemote = /^https?:\/\//i.test(row.path_or_url)
+    return {
+      id: row.id,
+      source: row.source,
+      title: row.title,
+      thumbUrl: row.thumb_path ? `/api/thumb?id=${encodeURIComponent(row.id)}` : isRemote ? row.path_or_url : `/api/thumb?id=${encodeURIComponent(row.id)}`,
+      imageUrl: isRemote ? row.path_or_url : `/api/raw?id=${encodeURIComponent(row.id)}`,
+      sourceUrl: isRemote ? row.path_or_url : undefined,
+      path: isRemote ? undefined : row.path_or_url,
+      width: row.width || undefined,
+      height: row.height || undefined,
+      palette,
+      tags,
+      score,
+      similarityReason,
+    }
+  }
+
+  async indexLocalFile(opts: {
+    id: string
+    source: ReferenceSource
+    filePath: string
+    title?: string
+    mtime?: number
+    tags?: string[]
+  }): Promise<ReferenceItem | null> {
+    if (!existsSync(opts.filePath)) return null
+    const thumbPath = join(this.thumbsRoot, `${hashId(opts.id)}.webp`)
+    const dims = await generateThumbAndDims(opts.filePath, thumbPath)
+    if (!dims) return null
+
+    const rgbBuf = await runMagickRgb(thumbPath)
+    if (!rgbBuf) return null
+
+    const sig = extractSignatureFromRgb(rgbBuf.rgb, rgbBuf.width, rgbBuf.height)
+    const tags = opts.tags ?? derivePathTags(opts.filePath)
+    const title = opts.title || basename(opts.filePath)
+    this.upsertRow({
+      id: opts.id,
+      source: opts.source,
+      path_or_url: opts.filePath,
+      title,
+      width: dims.width,
+      height: dims.height,
+      mtime: opts.mtime ?? Date.now(),
+      palette_json: JSON.stringify(sig.palette),
+      hist_f32: float32ToBytes(sig.vector),
+      clip_f32: null,
+      tags_json: JSON.stringify(tags),
+      thumb_path: thumbPath,
+    })
+
+    const saved = this.getById(opts.id)
+    return saved ? this.rowToReferenceItem(saved) : null
+  }
+
+  async syncFromGraphd(maxItems = 1200): Promise<{ synced: number; skipped: number; total: number }> {
+    if (this.indexing) return { synced: 0, skipped: 0, total: this.totalCatalogImages }
+    this.indexing = true
+    this.lastError = null
+    let synced = 0
+    let skipped = 0
+
+    try {
+      const files = await this.graphd.listAllImages(maxItems)
+      this.totalCatalogImages = files.length
+
+      const existingRows = this.db.query("SELECT id, mtime FROM images WHERE source = 'local'").all() as Array<{
+        id: string
+        mtime: number
+      }>
+      const existingMap = new Map(existingRows.map((r) => [r.id, r.mtime]))
+
+      const queue = files.filter((f) => {
+        if (f.ext === "svg" || f.ext === "ico") return false
+        const prevMtime = existingMap.get(f.id)
+        if (prevMtime !== undefined && prevMtime === f.mtime) {
+          skipped++
+          return false
+        }
+        return true
+      })
+
+      const concurrency = 6
+      let cursor = 0
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (cursor < queue.length) {
+          const item = queue[cursor++]!
+          const ok = await this.indexLocalFile({
+            id: item.id,
+            source: "local",
+            filePath: item.path,
+            title: item.title || basename(item.path),
+            mtime: item.mtime,
+          })
+          if (ok) synced++
+        }
+      })
+      await Promise.all(workers)
+      this.lastSyncedAt = new Date().toISOString()
+      return { synced, skipped, total: files.length }
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : "sync failed"
+      return { synced, skipped, total: this.totalCatalogImages }
+    } finally {
+      this.indexing = false
+    }
+  }
+
+  async extractPaletteFromPath(filePath: string): Promise<string[]> {
+    const rgbBuf = await runMagickRgb(filePath)
+    if (!rgbBuf) return []
+    return extractSignatureFromRgb(rgbBuf.rgb, rgbBuf.width, rgbBuf.height).palette
+  }
+
+  async runSemanticWorker(
+    op: { op: "embed_text"; query: string } | { op: "embed_images"; items: Array<{ id: string; path: string }> },
+  ): Promise<{ ok: boolean; vector?: number[]; vectors?: Array<{ id: string; vector: number[] }>; error?: string }> {
+    const scriptPath = join(packageRoot(), "scripts", "embed_worker.py")
+    if (!existsSync(scriptPath) || !Bun.which("uv")) {
+      return { ok: false, error: "uv or embed_worker.py unavailable" }
+    }
+    const proc = Bun.spawn(["uv", "run", scriptPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    proc.stdin.write(JSON.stringify(op) + "\n")
+    proc.stdin.end()
+    const stdout = await new Response(proc.stdout).text()
+    const code = await proc.exited
+    if (code !== 0 || !stdout.trim()) {
+      return { ok: false, error: `worker exited ${code}` }
+    }
+    return JSON.parse(stdout.trim().split("\n").pop()!) as {
+      ok: boolean
+      vector?: number[]
+      vectors?: Array<{ id: string; vector: number[] }>
+      error?: string
+    }
+  }
+
+  async indexSemanticBatch(limit = 64): Promise<{ embedded: number; error?: string }> {
+    const rows = this.db
+      .query("SELECT id, thumb_path, path_or_url FROM images WHERE clip_f32 IS NULL LIMIT ?1")
+      .all(limit) as Array<{ id: string; thumb_path: string | null; path_or_url: string }>
+
+    const candidates = rows
+      .map((r) => ({ id: r.id, path: r.thumb_path || r.path_or_url }))
+      .filter((r) => !/^https?:\/\//i.test(r.path) && existsSync(r.path))
+
+    if (candidates.length === 0) return { embedded: 0 }
+
+    const res = await this.runSemanticWorker({ op: "embed_images", items: candidates })
+    if (!res.ok || !res.vectors) return { embedded: 0, error: res.error }
+
+    const stmt = this.db.query("UPDATE images SET clip_f32 = ?1 WHERE id = ?2")
+    for (const item of res.vectors) {
+      stmt.run(float32ToBytes(new Float32Array(item.vector)), item.id)
+    }
+    return { embedded: res.vectors.length }
+  }
+
+  search(opts: SearchOptions, semanticQueryVec?: Float32Array | null): { total: number; items: ReferenceItem[] } {
+    const limit = Math.min(200, Math.max(1, opts.limit ?? 60))
+    const offset = Math.max(0, opts.offset ?? 0)
+    const whereClause = opts.source && opts.source !== "all" ? "WHERE source = ?1" : ""
+    const rows = (
+      whereClause
+        ? this.db.query(`SELECT * FROM images ${whereClause} ORDER BY mtime DESC`).all(opts.source!)
+        : this.db.query("SELECT * FROM images ORDER BY mtime DESC").all()
+    ) as IndexedImageRow[]
+
+    const targetRow = opts.similarTo ? this.getById(opts.similarTo) : null
+    const targetHist = targetRow ? bytesToFloat32(targetRow.hist_f32) : null
+    const targetClip = targetRow?.clip_f32 ? bytesToFloat32(targetRow.clip_f32) : null
+    const targetPalette = targetRow ? (JSON.parse(targetRow.palette_json) as string[]) : null
+
+    const queryHexes = (opts.palette ?? []).map(normalizeHex).filter((h): h is string => h !== null)
+    const paletteVec = queryHexes.length > 0 ? paletteToSignatureVector(queryHexes) : null
+
+    // Also allow typing hex codes directly into the text query
+    const rawQuery = (opts.query ?? "").trim()
+    const queryHexMatches = rawQuery.match(/#?[0-9a-fA-F]{6}\b/g) ?? []
+    const effectiveHexes =
+      queryHexes.length > 0
+        ? queryHexes
+        : queryHexMatches.map(normalizeHex).filter((h): h is string => h !== null)
+    const effectivePaletteVec = paletteVec ?? (effectiveHexes.length > 0 ? paletteToSignatureVector(effectiveHexes) : null)
+
+    const textTokens = rawQuery
+      .toLowerCase()
+      .replace(/#?[0-9a-fA-F]{6}\b/g, "")
+      .split(/\s+/)
+      .filter((t) => t.length >= 2)
+
+    const scored: Array<{ row: IndexedImageRow; score: number; reason?: string }> = []
+
+    for (const row of rows) {
+      if (targetRow && row.id === targetRow.id) continue
+
+      let score = 0
+      const reasons: string[] = []
+      const rowHist =
+        row.hist_f32.byteLength === SIGNATURE_DIM * 4 ? bytesToFloat32(row.hist_f32) : new Float32Array(SIGNATURE_DIM)
+      const rowPalette = JSON.parse(row.palette_json) as string[]
+
+      if (targetRow && targetHist) {
+        const colSim = cosineSimilarity(targetHist, rowHist)
+        const palSim = targetPalette ? paletteOverlapSimilarity(targetPalette, rowPalette) : colSim
+        if (targetClip && row.clip_f32) {
+          const semSim = cosineSimilarity(targetClip, bytesToFloat32(row.clip_f32))
+          score = 0.65 * semSim + 0.2 * colSim + 0.15 * palSim
+          reasons.push(`${Math.round(score * 100)}% energy match`)
+        } else {
+          score = 0.55 * colSim + 0.45 * palSim
+          reasons.push(`${Math.round(score * 100)}% tone & palette`)
+        }
+      } else if (effectivePaletteVec && effectiveHexes.length > 0) {
+        const colSim = cosineSimilarity(effectivePaletteVec, rowHist)
+        const palSim = paletteOverlapSimilarity(effectiveHexes, rowPalette)
+        score = 0.45 * colSim + 0.55 * palSim
+        reasons.push(`${Math.round(score * 100)}% palette match`)
+      } else if (semanticQueryVec && row.clip_f32) {
+        score = cosineSimilarity(semanticQueryVec, bytesToFloat32(row.clip_f32))
+        reasons.push(`${Math.round(score * 100)}% semantic`)
+      }
+
+      if (textTokens.length > 0) {
+        const hay = `${row.title} ${row.path_or_url} ${row.tags_json}`.toLowerCase()
+        let hits = 0
+        for (const tok of textTokens) {
+          if (hay.includes(tok)) hits++
+        }
+        if (hits === 0 && !semanticQueryVec && !targetRow && !effectivePaletteVec) {
+          continue
+        }
+        const textScore = hits / textTokens.length
+        score = semanticQueryVec ? score + textScore * 0.25 : Math.max(score, textScore)
+        if (hits > 0) reasons.push(`matches "${textTokens.join(" ")}"`)
+      }
+
+      if (!targetRow && !effectivePaletteVec && textTokens.length === 0 && !semanticQueryVec) {
+        score = 1
+      }
+
+      scored.push({
+        row,
+        score: Number(score.toFixed(4)),
+        reason: reasons.join(" · ") || undefined,
+      })
+    }
+
+    if (targetRow || effectivePaletteVec || textTokens.length > 0 || semanticQueryVec) {
+      scored.sort((a, b) => b.score - a.score)
+    }
+
+    const slice = scored.slice(offset, offset + limit)
+    return {
+      total: scored.length,
+      items: slice.map((s) => this.rowToReferenceItem(s.row, s.score, s.reason)),
+    }
+  }
+}
