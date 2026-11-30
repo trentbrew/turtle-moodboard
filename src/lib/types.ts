@@ -1,6 +1,6 @@
 export type ReferenceSource = "local" | "upload" | "url" | "arena" | "same-energy" | "pinterest" | "video"
 
-export type VisionProviderId = "gemini" | "openai" | "anthropic" | "ollama"
+export type VisionProviderId = "gemini" | "openai" | "anthropic" | "agy" | "ollama"
 
 export interface VisionProviderInfo {
   id: VisionProviderId

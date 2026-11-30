@@ -414,4 +414,133 @@ describe("MoodboardStore and HTTP server", () => {
 
     index.close()
   })
+
+  test("backfills and ingests Pinterest pins via Gemini Flash-Lite when Ollama is offline", async () => {
+    const dir = makeTempDir()
+    const pngPath = join(dir, "pin.png")
+    const proc = Bun.spawn(["magick", "-size", "24x24", "xc:#264653", pngPath])
+    await proc.exited
+    const pngBytes = new Uint8Array(await Bun.file(pngPath).arrayBuffer())
+
+    let geminiCalls = 0
+    const fakeVisionFetch = (async (input: string | URL) => {
+      const url = String(input)
+      if (url.includes("generativelanguage.googleapis.com") && url.includes("gemini-2.5-flash-lite")) {
+        geminiCalls++
+        return Response.json({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      description: "Deep slate coastal study.",
+                      mood: "muted maritime",
+                      feeling: "quiet clarity",
+                      textures: ["matte slate"],
+                      lighting: "diffused overcast",
+                      synaesthesia: {
+                        keySignature: "B minor",
+                        tempo: "76 BPM",
+                        sonicProfile: "cello harmonics",
+                        temperature: "cool",
+                        tactileWeight: "medium",
+                        season: "autumn",
+                      },
+                      tags: ["slate", "maritime"],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        })
+      }
+      throw new Error("Ollama offline")
+    }) as typeof fetch
+
+    const htmlPayload = `<html><script id="__PWS_INITIAL_PROPS__" type="application/json">${JSON.stringify({
+      initialReduxState: {
+        boards: {
+          "9002": {
+            id: "9002",
+            name: "cloud_test",
+            url: "/trent_brew/cloud_test/",
+            pin_count: 1,
+            privacy: "public",
+          },
+        },
+      },
+    })}</script></html>`
+
+    const fakeNetFetch = (async (input: string | URL) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/trent_brew/cloud_test/") return new Response(htmlPayload, { status: 200 })
+      if (url.pathname === "/resource/BoardFeedResource/get/") {
+        return Response.json({
+          resource_response: {
+            bookmark: null,
+            data: [
+              {
+                id: "pin_cloud_1",
+                type: "pin",
+                title: "Slate Study",
+                images: { orig: { url: "https://i.pinimg.com/originals/12/34/56.png", width: 24, height: 24 } },
+              },
+            ],
+          },
+        })
+      }
+      if (url.hostname === "i.pinimg.com") {
+        return new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } })
+      }
+      return new Response("not found", { status: 404 })
+    }) as unknown as typeof fetch
+
+    const store = new MoodboardStore({ storePath: join(dir, "boards.json"), hub: null })
+    const index = new VisualIndex({
+      dbPath: join(dir, "index.sqlite"),
+      thumbsRoot: join(dir, "thumbs"),
+      uploadsRoot: join(dir, "uploads"),
+    })
+    const vision = new VisionAnalyzer({ fetchImpl: fakeVisionFetch, env: { GEMINI_API_KEY: "gem-test" } })
+
+    const handler = createRequestHandler({
+      index,
+      store,
+      vision,
+      fetchImpl: fakeNetFetch,
+      uploadsRoot: join(dir, "uploads"),
+    })
+
+    // First ingest without vision analysis (simulating earlier unanalyzed import)
+    const impRes = await handler(
+      new Request("http://127.0.0.1:19557/api/boards/import", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ url: "https://www.pinterest.com/trent_brew/cloud_test/", analyze: false }),
+      }),
+    )
+    expect(impRes.status).toBe(200)
+    expect(geminiCalls).toBe(0)
+
+    // Backfill via /api/vision/batch using Gemini Flash-Lite
+    const batchRes = await handler(
+      new Request("http://127.0.0.1:19557/api/vision/batch", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ limit: 50, source: "pinterest", provider: "gemini", wait: true }),
+      }),
+    )
+    const batchBody = (await batchRes.json()) as { ok: boolean; completed: number }
+    expect(batchBody.ok).toBe(true)
+    expect(batchBody.completed).toBe(1)
+    expect(geminiCalls).toBe(1)
+
+    const boards = (await store.listBoards()).docs
+    expect(boards[0]!.items[0]!.meta?.model).toBe("gemini-2.5-flash-lite")
+    expect(boards[0]!.items[0]!.meta?.mood).toBe("muted maritime")
+
+    index.close()
+  })
 })

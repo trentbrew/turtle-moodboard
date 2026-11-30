@@ -312,7 +312,12 @@ export class VisualIndex {
     return row?.n ?? 0
   }
 
-  listUnanalyzedRows(limit = 5): IndexedImageRow[] {
+  listUnanalyzedRows(limit = 5, source?: ReferenceSource): IndexedImageRow[] {
+    if (source) {
+      return this.db
+        .query("SELECT * FROM images WHERE meta_json IS NULL AND source = ?1 ORDER BY mtime DESC LIMIT ?2")
+        .all(source, limit) as IndexedImageRow[]
+    }
     return this.db
       .query("SELECT * FROM images WHERE meta_json IS NULL ORDER BY mtime DESC LIMIT ?1")
       .all(limit) as IndexedImageRow[]

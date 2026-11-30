@@ -214,27 +214,83 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     visionLastError = null
 
     try {
-      for (const row of rows) {
-        if (batchCancel) break
-        const img = await resolveImageBase64(row.id)
-        if (!img) {
-          batchDone++
-          continue
-        }
-        const meta = await vision.analyzeBase64({
-          imageBase64: img.base64,
-          provider,
-          model,
-          paletteHint: img.palette,
+      const activeProvider = await vision.resolveProvider(provider)
+      let storeChain = Promise.resolve()
+      const persistMeta = (rowId: string, meta: Awaited<ReturnType<typeof vision.analyzeBase64>>) => {
+        index.setMeta(rowId, meta)
+        const updatedRow = index.getById(rowId)
+        storeChain = storeChain.then(async () => {
+          if (updatedRow) {
+            await store.upsertVisualReference(index.rowToReferenceItem(updatedRow))
+          }
+          await store.updateItemMetaOnBoards(rowId, meta, targetBoardId)
         })
-        index.setMeta(row.id, meta)
-        const updatedRow = index.getById(row.id)
-        if (updatedRow) {
-          await store.upsertVisualReference(index.rowToReferenceItem(updatedRow))
-        }
-        await store.updateItemMetaOnBoards(row.id, meta, targetBoardId)
-        batchDone++
+        return storeChain
       }
+
+      if (activeProvider === "agy") {
+        const chunkSize = 8
+        const chunks: IndexedImageRow[][] = []
+        for (let i = 0; i < rows.length; i += chunkSize) {
+          chunks.push(rows.slice(i, i + chunkSize))
+        }
+        let chunkIdx = 0
+        const concurrency = Math.min(3, chunks.length)
+        const workers = Array.from({ length: concurrency }, async () => {
+          while (chunkIdx < chunks.length && !batchCancel) {
+            const chunk = chunks[chunkIdx++]!
+            try {
+              const inputs = chunk.map((row) => ({
+                id: row.id,
+                filePath: row.thumb_path && existsSync(row.thumb_path) ? row.thumb_path : row.path_or_url,
+                paletteHint: JSON.parse(row.palette_json) as string[],
+              }))
+              const results = await vision.analyzeAgyBatch(inputs, model)
+              for (const row of chunk) {
+                const meta = results.get(row.id)
+                if (meta) {
+                  await persistMeta(row.id, meta)
+                }
+              }
+            } catch (err) {
+              visionLastError = err instanceof Error ? err.message : "agy batch failed"
+            } finally {
+              batchDone += chunk.length
+            }
+          }
+        })
+        await Promise.all(workers)
+        return
+      }
+
+      const concurrency = activeProvider === "ollama" ? 1 : Math.min(6, rows.length)
+      let cursor = 0
+
+      const workers = Array.from({ length: concurrency }, async () => {
+        while (cursor < rows.length && !batchCancel) {
+          const row = rows[cursor++]!
+          try {
+            const img = await resolveImageBase64(row.id)
+            if (!img) {
+              batchDone++
+              continue
+            }
+            const meta = await vision.analyzeBase64({
+              imageBase64: img.base64,
+              provider: activeProvider,
+              model,
+              paletteHint: img.palette,
+            })
+            await persistMeta(row.id, meta)
+          } catch (err) {
+            visionLastError = err instanceof Error ? err.message : "batch item failed"
+            if (activeProvider === "ollama") throw err
+          } finally {
+            batchDone++
+          }
+        }
+      })
+      await Promise.all(workers)
     } catch (err) {
       visionLastError = err instanceof Error ? err.message : "batch paused"
     } finally {
@@ -247,6 +303,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     boardId?: string
     boardName?: string
     analyze?: boolean
+    provider?: VisionProviderId
     model?: string
     waitForVision?: boolean
     maxPins?: number
@@ -375,19 +432,33 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       } else if (batchRunning) {
         visionSkippedReason = "another vision batch is already running"
       } else {
-        const ollama = await vision.inspectOllama()
-        if (!ollama.reachable) {
-          visionSkippedReason = "Ollama not reachable"
-        } else if (!opts.model && !ollama.selectedModel) {
-          visionSkippedReason = "no vision-capable Ollama model available"
+        const activeProvider = await vision.resolveProvider(opts.provider)
+        let ready = false
+        if (activeProvider === "ollama") {
+          const ollama = await vision.inspectOllama()
+          if (!ollama.reachable) {
+            visionSkippedReason = "Ollama not reachable"
+          } else if (!opts.model && !ollama.selectedModel) {
+            visionSkippedReason = "no vision-capable Ollama model available"
+          } else {
+            ready = true
+          }
         } else {
+          const providerInfo = vision.listProviders(false).providers.find((p) => p.id === activeProvider)
+          if (!providerInfo?.available) {
+            visionSkippedReason = `${activeProvider} API key not configured`
+          } else {
+            ready = true
+          }
+        }
+        if (ready) {
           visionStarted = true
           if (opts.waitForVision) {
-            await runVisionBatchRows(unanalyzed, opts.model, saved.doc.id)
+            await runVisionBatchRows(unanalyzed, opts.model, saved.doc.id, activeProvider)
             const refreshed = (await store.listBoards()).docs.find((d) => d.id === saved.doc.id)
             if (refreshed) saved.doc = refreshed
           } else {
-            void runVisionBatchRows(unanalyzed, opts.model, saved.doc.id)
+            void runVisionBatchRows(unanalyzed, opts.model, saved.doc.id, activeProvider)
           }
         }
       }
@@ -573,6 +644,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           title?: string
           pageUrl?: string
           analyze?: boolean
+          provider?: VisionProviderId
           model?: string
           boardId?: string
           note?: string
@@ -593,6 +665,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
                 url: rawUrl,
                 boardId: body.boardId,
                 analyze: body.analyze ?? true,
+                provider: body.provider,
                 model: body.model,
               }),
             )
@@ -628,6 +701,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
             await finalizeIngest({
               item,
               analyze: Boolean(body.analyze),
+              provider: body.provider,
               model: body.model,
               boardId: body.boardId,
               note: body.note,
@@ -718,6 +792,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         boardId?: string
         boardName?: string
         analyze?: boolean
+        provider?: VisionProviderId
         model?: string
         waitForVision?: boolean
         maxPins?: number
@@ -741,6 +816,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
             boardId: body.boardId,
             boardName: body.boardName,
             analyze: body.analyze ?? true,
+            provider: body.provider,
             model: body.model,
             waitForVision: body.waitForVision,
             maxPins: body.maxPins,
@@ -940,14 +1016,28 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       let limit = 5
       let provider: VisionProviderId | undefined
       let model: string | undefined
+      let source: ReferenceSource | undefined
+      let wait = false
       try {
-        const body = (await req.json()) as { limit?: number; provider?: VisionProviderId; model?: string }
-        if (typeof body?.limit === "number") limit = Math.min(20, Math.max(1, Math.round(body.limit)))
+        const body = (await req.json()) as {
+          limit?: number
+          provider?: VisionProviderId
+          model?: string
+          source?: ReferenceSource
+          wait?: boolean
+        }
+        if (typeof body?.limit === "number") limit = Math.min(250, Math.max(1, Math.round(body.limit)))
         if (typeof body?.provider === "string") provider = body.provider
         if (typeof body?.model === "string" && body.model.trim()) model = body.model.trim()
+        if (typeof body?.source === "string") source = body.source
+        if (typeof body?.wait === "boolean") wait = body.wait
       } catch {}
 
-      const rows = index.listUnanalyzedRows(limit)
+      const rows = index.listUnanalyzedRows(limit, source)
+      if (wait) {
+        await runVisionBatchRows(rows, model, undefined, provider)
+        return Response.json({ ok: true, completed: batchDone, status: await buildVisionStatus() })
+      }
       void runVisionBatchRows(rows, model, undefined, provider)
 
       return Response.json({ ok: true, started: rows.length, status: await buildVisionStatus() })

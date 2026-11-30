@@ -163,9 +163,81 @@ describe("VisionAnalyzer resource guardrails", () => {
       durationSec: 45,
       colorScript: ["#F4F1EA", "#E76F51"],
     })
-    expect(calledUrl).toContain("gemini-2.5-flash:generateContent")
+    expect(calledUrl).toContain("gemini-2.5-flash-lite:generateContent")
     expect(meta.synaesthesia.keySignature).toBe("D major")
-    expect(meta.model).toBe("gemini-2.5-flash")
+    expect(meta.model).toBe("gemini-2.5-flash-lite")
+  })
+
+  test("falls back to agy CLI with gemini-3.8-flash-low when API keys are unset", async () => {
+    const dir = makeTempDir()
+    const img1 = join(dir, "a.webp")
+    const img2 = join(dir, "b.webp")
+    writeFileSync(img1, "fake1")
+    writeFileSync(img2, "fake2")
+
+    let capturedArgs: string[] = []
+    const analyzer = new VisionAnalyzer({
+      env: {},
+      agyBin: "/usr/local/bin/agy",
+      agyRunner: async (args) => {
+        capturedArgs = args
+        return {
+          exitCode: 0,
+          stderr: "",
+          stdout: JSON.stringify({
+            status: "SUCCESS",
+            structured_output: {
+              items: [
+                {
+                  id: "pinterest:1",
+                  description: "Minimal brutalist stair.",
+                  mood: "quiet geometry",
+                  feeling: "stillness",
+                  textures: ["raw concrete"],
+                  lighting: "hard noon shadow",
+                  synaesthesia: {
+                    keySignature: "C minor",
+                    tempo: "70 BPM",
+                    sonicProfile: "sub bass",
+                    temperature: "cool",
+                    tactileWeight: "heavy",
+                    season: "winter",
+                  },
+                  tags: ["concrete"],
+                },
+                {
+                  id: "pinterest:2",
+                  description: "Warm analog deck.",
+                  mood: "analog warmth",
+                  feeling: "nostalgic focus",
+                  textures: ["birch plywood"],
+                  lighting: "soft daylight",
+                  synaesthesia: {
+                    keySignature: "G major",
+                    tempo: "88 BPM",
+                    sonicProfile: "vinyl crackle",
+                    temperature: "warm",
+                    tactileWeight: "medium",
+                    season: "autumn",
+                  },
+                  tags: ["analog"],
+                },
+              ],
+            },
+          }),
+        }
+      },
+    })
+
+    expect(await analyzer.resolveProvider()).toBe("agy")
+    const batch = await analyzer.analyzeAgyBatch([
+      { id: "pinterest:1", filePath: img1 },
+      { id: "pinterest:2", filePath: img2 },
+    ])
+    expect(capturedArgs).toContain("gemini-3.8-flash-low")
+    expect(capturedArgs).toContain("--add-dir")
+    expect(batch.get("pinterest:1")?.mood).toBe("quiet geometry")
+    expect(batch.get("pinterest:2")?.synaesthesia.keySignature).toBe("G major")
   })
 })
 

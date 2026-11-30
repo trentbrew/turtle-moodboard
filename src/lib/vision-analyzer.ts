@@ -1,13 +1,16 @@
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 import type { OllamaModelInfo, SynaestheticMeta, VisionProviderId, VisionProviderInfo } from "./types"
 
 const DEFAULT_OLLAMA_URL = process.env.OLLAMA_HOST || "http://127.0.0.1:11434"
 const MIN_SAFE_MEM_MB = 1200
 
 export const DEFAULT_CLOUD_MODELS: Record<Exclude<VisionProviderId, "ollama">, string> = {
-  gemini: process.env.TURTLE_MOODBOARD_GEMINI_MODEL || "gemini-2.5-flash",
+  gemini: process.env.TURTLE_MOODBOARD_GEMINI_MODEL || "gemini-2.5-flash-lite",
   openai: process.env.TURTLE_MOODBOARD_OPENAI_MODEL || "gpt-4o-mini",
   anthropic: process.env.TURTLE_MOODBOARD_ANTHROPIC_MODEL || "claude-3-5-haiku-latest",
+  agy: process.env.TURTLE_MOODBOARD_AGY_MODEL || "gemini-3.8-flash-low",
 }
 
 const VISION_NAME_PATTERNS: ReadonlyArray<{ re: RegExp; weight: number }> = [
@@ -156,21 +159,62 @@ export function normalizeSynaestheticMeta(raw: unknown, model: string): Synaesth
   }
 }
 
+export type AgyRunner = (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }>
+
+async function defaultAgyRunner(args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" })
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ])
+  return { exitCode, stdout, stderr }
+}
+
+const AGY_BATCH_SCHEMA = {
+  type: "object",
+  properties: {
+    items: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          id: { type: "string" },
+          ...SYNAESTHETIC_SCHEMA.properties,
+        },
+        required: ["id", ...SYNAESTHETIC_SCHEMA.required],
+      },
+    },
+  },
+  required: ["items"],
+} as const
+
 export interface VisionAnalyzerConfig {
   baseUrl?: string
   fetchImpl?: typeof fetch
   env?: Record<string, string | undefined>
+  agyBin?: string | null
+  agyRunner?: AgyRunner
 }
 
 export class VisionAnalyzer {
   private readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
   private readonly env: Record<string, string | undefined>
+  private readonly agyBin: string | null
+  private readonly agyRunner: AgyRunner
 
   constructor(opts: VisionAnalyzerConfig = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_OLLAMA_URL).replace(/\/$/, "")
     this.fetchImpl = opts.fetchImpl ?? fetch
     this.env = opts.env ?? process.env
+    this.agyBin =
+      opts.agyBin !== undefined
+        ? opts.agyBin
+        : opts.env
+          ? opts.env.TURTLE_MOODBOARD_AGY_BIN || null
+          : this.env.TURTLE_MOODBOARD_AGY_BIN || Bun.which("agy") || null
+    this.agyRunner = opts.agyRunner ?? defaultAgyRunner
   }
 
   private apiKeys() {
@@ -186,7 +230,7 @@ export class VisionAnalyzer {
     const providers: VisionProviderInfo[] = [
       {
         id: "gemini",
-        label: "Gemini Flash (Cloud)",
+        label: "Gemini 2.5 Flash-Lite (Cloud)",
         available: Boolean(keys.gemini),
         defaultModel: DEFAULT_CLOUD_MODELS.gemini,
         kind: "cloud",
@@ -203,6 +247,13 @@ export class VisionAnalyzer {
         label: "Claude Vision (Cloud)",
         available: Boolean(keys.anthropic),
         defaultModel: DEFAULT_CLOUD_MODELS.anthropic,
+        kind: "cloud",
+      },
+      {
+        id: "agy",
+        label: "Antigravity CLI (agy · Flash)",
+        available: Boolean(this.agyBin),
+        defaultModel: DEFAULT_CLOUD_MODELS.agy,
         kind: "cloud",
       },
       {
@@ -465,12 +516,105 @@ export class VisionAnalyzer {
     return normalizeSynaestheticMeta(parseJsonFromText(rawText), chosenModel)
   }
 
+  private async invokeAgy(
+    prompt: string,
+    schema: unknown,
+    dirs: string[],
+    model: string,
+  ): Promise<unknown> {
+    if (!this.agyBin) throw new Error("Antigravity CLI (agy) not found on PATH")
+    const args = [
+      this.agyBin,
+      "--model",
+      model,
+      "--effort",
+      "low",
+      "--disable-slash-commands",
+      "--output-format",
+      "json",
+      "--json-schema",
+      JSON.stringify(schema),
+    ]
+    for (const dir of [...new Set(dirs)]) {
+      args.push("--add-dir", dir)
+    }
+    args.push("-p", prompt)
+
+    const res = await this.agyRunner(args)
+    if (res.exitCode !== 0) {
+      const detail = (res.stderr || res.stdout).trim().slice(0, 200)
+      throw new Error(`agy exit ${res.exitCode}: ${detail || "failed"}`)
+    }
+    const envelope = parseJsonFromText(res.stdout) as {
+      structured_output?: unknown
+      response?: string
+    }
+    if (envelope && typeof envelope === "object") {
+      if (envelope.structured_output !== undefined) return envelope.structured_output
+      if (typeof envelope.response === "string") return parseJsonFromText(envelope.response)
+    }
+    return envelope
+  }
+
+  private async runAgy(prompt: string, imageBase64: string, model: string): Promise<SynaestheticMeta> {
+    const dir = join(tmpdir(), "turtle-moodboard-agy")
+    mkdirSync(dir, { recursive: true })
+    const tmpPath = join(dir, `img-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`)
+    writeFileSync(tmpPath, Buffer.from(imageBase64, "base64"))
+    try {
+      const fullPrompt = `Read the image at ${tmpPath} using read_file.\n${prompt}`
+      const raw = await this.invokeAgy(fullPrompt, SYNAESTHETIC_SCHEMA, [dir], model)
+      return normalizeSynaestheticMeta(raw, model)
+    } finally {
+      rmSync(tmpPath, { force: true })
+    }
+  }
+
+  /** Analyze multiple local image files in a single agy turn to amortize CLI startup latency. */
+  async analyzeAgyBatch(
+    items: Array<{ id: string; filePath: string; paletteHint?: string[] }>,
+    model?: string,
+  ): Promise<Map<string, SynaestheticMeta>> {
+    const chosenModel = model || DEFAULT_CLOUD_MODELS.agy
+    const valid = items.filter((item) => existsSync(item.filePath))
+    const out = new Map<string, SynaestheticMeta>()
+    if (valid.length === 0) return out
+
+    const lines = valid.map((item, i) => {
+      const pal = item.paletteHint?.length ? ` (palette: ${item.paletteHint.join(", ")})` : ""
+      return `${i + 1}. id="${item.id}" path="${item.filePath}"${pal}`
+    })
+    const prompt = [
+      `Read each of these ${valid.length} image files using read_file (call read_file in parallel for all paths).`,
+      ANALYSIS_PROMPT,
+      `Return JSON matching the schema with an "items" array containing one entry per id (copy each "id" string verbatim):`,
+      ...lines,
+    ].join("\n")
+
+    const dirs = valid.map((v) => dirname(v.filePath))
+    const parsed = (await this.invokeAgy(prompt, AGY_BATCH_SCHEMA, dirs, chosenModel)) as {
+      items?: Array<Record<string, unknown>>
+    }
+    for (const entry of parsed?.items ?? []) {
+      const id = typeof entry?.id === "string" ? entry.id : ""
+      if (!id) continue
+      out.set(id, normalizeSynaestheticMeta(entry, chosenModel))
+    }
+    return out
+  }
+
   async resolveProvider(requested?: VisionProviderId): Promise<VisionProviderId> {
     if (requested) return requested
+    const envPref = this.env.TURTLE_MOODBOARD_VISION_PROVIDER as VisionProviderId | undefined
+    if (envPref) {
+      const avail = this.listProviders(true).providers.find((p) => p.id === envPref)?.available
+      if (avail) return envPref
+    }
     const keys = this.apiKeys()
     if (keys.gemini) return "gemini"
     if (keys.openai) return "openai"
     if (keys.anthropic) return "anthropic"
+    if (this.agyBin) return "agy"
     return "ollama"
   }
 
@@ -497,6 +641,8 @@ export class VisionAnalyzer {
         return this.runOpenAI(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.openai)
       case "anthropic":
         return this.runAnthropic(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.anthropic)
+      case "agy":
+        return this.runAgy(prompt, opts.imageBase64, opts.model || DEFAULT_CLOUD_MODELS.agy)
       case "ollama":
       default:
         return this.runOllama(prompt, opts.imageBase64, opts.model, opts.availableMemMb)

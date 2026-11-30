@@ -281,9 +281,12 @@
     try {
       const isBoard = isPinterestBoardLink(clean)
       const endpoint = isBoard ? "/api/boards/import" : "/api/uploads"
-      const payload = isBoard
-        ? { url: clean, analyze: true, model: selectedVisionModel || undefined }
-        : { url: clean, analyze: true, model: selectedVisionModel || undefined }
+      const payload = {
+        url: clean,
+        analyze: true,
+        provider: selectedProvider,
+        model: selectedProvider === "ollama" ? selectedVisionModel || undefined : undefined,
+      }
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "content-type": "application/json" },
