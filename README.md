@@ -31,3 +31,7 @@ bun run server   # Serve dist/ and /api/* on 127.0.0.1:19557
 bun run check    # TypeScript check
 bun test         # Run test suite
 ```
+
+## Roadmap & Notes
+
+- [Educational Videos Roadmap](docs/educational-videos.md) — notes on scene-cut extraction, full transcript alignment, and pedagogical vision lenses.
