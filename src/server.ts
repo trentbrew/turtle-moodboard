@@ -11,6 +11,7 @@ import { MoodboardStore, normalizeBoardId, slugifyMoodboardId } from "./lib/trel
 import type { MoodboardDoc, PinnedReference, ReferenceItem, ReferenceSource, VisionProviderId, VisionStatus } from "./lib/types"
 import { ingestVideo } from "./lib/video-ingest"
 import { buildContactSheetBase64, imageFileToJpegBase64, readAvailableMemMb, VisionAnalyzer } from "./lib/vision-analyzer"
+import { MAX_META_ATTEMPTS, VisionQueue } from "./lib/vision-queue"
 import { type IndexedImageRow, VisualIndex } from "./lib/visual-index"
 import {
   API_VERSION,
@@ -23,6 +24,14 @@ import {
 } from "./paths"
 
 const port = Number(process.env.TURTLE_MOODBOARD_PORT ?? DEFAULT_PORT)
+
+// Each agy spawn opens the OS keyring. Concurrent spawns can trip agy's
+// one-hour keyring-timeout fallback, which forces a headless re-auth, so
+// serialize by default and allow opt-in parallelism.
+const agyBatchConcurrency = Math.max(
+  1,
+  Number.parseInt(process.env.TURTLE_MOODBOARD_AGY_CONCURRENCY ?? "1", 10) || 1,
+)
 
 const MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -82,6 +91,18 @@ export interface ServerDeps {
   distRoot?: string
   uploadsRoot?: string
   port?: number
+  /**
+   * Run the background vision queue (analyze every ingested image, critique finished boards).
+   * Off by default so tests never call a real provider; the server entry point turns it on.
+   */
+  autoVision?: boolean
+}
+
+/** Read an optional tri-state `analyze` flag: true = analyze inline, false = opt out, undefined = queue. */
+function parseAnalyzeFlag(value: unknown): boolean | undefined {
+  if (value === true || value === "true" || value === "1") return true
+  if (value === false || value === "false" || value === "0") return false
+  return undefined
 }
 
 export function createRequestHandler(deps: ServerDeps = {}) {
@@ -95,15 +116,24 @@ export function createRequestHandler(deps: ServerDeps = {}) {
   const uploadRoot = deps.uploadsRoot ?? uploadsDir()
   const serverPort = deps.port ?? port
 
-  let batchRunning = false
-  let batchCancel = false
-  let batchDone = 0
-  let batchTotal = 0
   let visionLastError: string | null = null
+
+  const queue = new VisionQueue({
+    index,
+    store,
+    vision,
+    // applyDirection left unset: a critique only fills an empty or placeholder direction, never a written one.
+    curateBoard: (boardId, board, provider, model) => curateBoardDoc(boardId, { board, provider, model }),
+    adoptItem: adoptPinnedItem,
+    enabled: deps.autoVision ?? false,
+    agyConcurrency: agyBatchConcurrency,
+    log: (msg) => console.log(msg),
+  })
 
   async function buildVisionStatus(): Promise<VisionStatus> {
     const ollama = await vision.inspectOllama()
     const { providers, defaultProvider } = vision.listProviders(ollama.reachable)
+    const q = await queue.status()
     return {
       provider: defaultProvider,
       providers,
@@ -113,11 +143,39 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       selectedModel: ollama.selectedModel,
       loadedModels: ollama.loadedModels,
       analyzedCount: index.getAnalyzedCount(),
-      batchRunning,
-      batchDone,
-      batchTotal,
-      lastError: visionLastError,
+      batchRunning: q.running,
+      batchDone: q.done,
+      batchTotal: q.total,
+      lastError: visionLastError ?? q.lastError,
+      queue: q,
     }
+  }
+
+  /** Download and index a board pin that never reached the index (e.g. an Are.na result saved onto a board). */
+  async function adoptPinnedItem(item: PinnedReference): Promise<boolean> {
+    if (item.source === "local" || item.source === "video") return false
+    const url = /^https?:\/\//i.test(item.imageUrl) ? item.imageUrl : null
+    if (!url) return false
+    const res = await fetchImpl(url, {
+      headers: item.pageUrl && /^https?:\/\//i.test(item.pageUrl) ? { referer: item.pageUrl } : {},
+      signal: AbortSignal.timeout(12000),
+    })
+    if (!res.ok) return false
+    await mkdir(uploadRoot, { recursive: true })
+    const bytes = new Uint8Array(await res.arrayBuffer())
+    const hash = createHash("sha256").update(url).digest("hex").slice(0, 16)
+    const dest = join(uploadRoot, `ref-${hash}${extname(new URL(url).pathname) || ".jpg"}`)
+    await writeFile(dest, bytes)
+    const indexed = await index.indexLocalFile({
+      id: item.id,
+      source: item.source,
+      filePath: dest,
+      title: item.title,
+      tags: item.tags,
+      sourceUrl: item.sourceUrl ?? url,
+      pageUrl: item.pageUrl,
+    })
+    return Boolean(indexed)
   }
 
   async function resolveImageBase64(id?: string, imageUrl?: string): Promise<{ base64: string; palette: string[] } | null> {
@@ -159,16 +217,21 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     let finalItem = opts.item
     let analysisError: string | undefined
 
-    if (opts.analyze) {
+    index.setMetaSkip(finalItem.id, opts.analyze === false)
+    if (opts.analyze === true && !finalItem.meta) {
+      // Inline on request; on failure the image stays queued and the background queue retries it.
       try {
-        const img = await resolveImageBase64(finalItem.id)
-        if (img) {
-          const meta = await vision.analyzeBase64({
+        const meta = await queue.exclusive(async () => {
+          const img = await resolveImageBase64(finalItem.id)
+          if (!img) return null
+          return vision.analyzeBase64({
             imageBase64: img.base64,
             provider: opts.provider,
             model: opts.model,
             paletteHint: img.palette,
           })
+        })
+        if (meta) {
           index.setMeta(finalItem.id, meta)
           finalItem = {
             ...finalItem,
@@ -188,11 +251,15 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       pinnedBoardId = board.id
     }
 
+    const queued = !finalItem.meta && opts.analyze !== false
+    if (queued || pinnedBoardId) queue.kick("ingest")
+
     return {
       ok: true,
       item: finalItem,
       palette: finalItem.palette,
       meta: finalItem.meta,
+      queued,
       graphSynced: graph.synced,
       graphEntityId: graph.entityId,
       pinnedBoardId,
@@ -249,111 +316,6 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       critique,
     })
     return { ...saved, critique }
-  }
-
-  async function runVisionBatchRows(
-    rows: IndexedImageRow[],
-    model?: string,
-    targetBoardId?: string,
-    provider?: VisionProviderId,
-  ): Promise<void> {
-    if (rows.length === 0 || batchRunning) return
-    batchRunning = true
-    batchCancel = false
-    batchDone = 0
-    batchTotal = rows.length
-    visionLastError = null
-
-    try {
-      const activeProvider = await vision.resolveProvider(provider)
-      let storeChain = Promise.resolve()
-      const persistMeta = (rowId: string, meta: Awaited<ReturnType<typeof vision.analyzeBase64>>) => {
-        index.setMeta(rowId, meta)
-        const updatedRow = index.getById(rowId)
-        storeChain = storeChain.then(async () => {
-          if (updatedRow) {
-            await store.upsertVisualReference(index.rowToReferenceItem(updatedRow))
-          }
-          await store.updateItemMetaOnBoards(rowId, meta, targetBoardId)
-        })
-        return storeChain
-      }
-
-      if (activeProvider === "agy") {
-        const chunkSize = 8
-        const chunks: IndexedImageRow[][] = []
-        for (let i = 0; i < rows.length; i += chunkSize) {
-          chunks.push(rows.slice(i, i + chunkSize))
-        }
-        let chunkIdx = 0
-        const concurrency = Math.min(3, chunks.length)
-        const workers = Array.from({ length: concurrency }, async () => {
-          while (chunkIdx < chunks.length && !batchCancel) {
-            const chunk = chunks[chunkIdx++]!
-            try {
-              const inputs = chunk.map((row) => ({
-                id: row.id,
-                filePath: row.thumb_path && existsSync(row.thumb_path) ? row.thumb_path : row.path_or_url,
-                paletteHint: JSON.parse(row.palette_json) as string[],
-              }))
-              const results = await vision.analyzeAgyBatch(inputs, model)
-              for (const row of chunk) {
-                const meta = results.get(row.id)
-                if (meta) {
-                  await persistMeta(row.id, meta)
-                }
-              }
-            } catch (err) {
-              visionLastError = err instanceof Error ? err.message : "agy batch failed"
-            } finally {
-              batchDone += chunk.length
-            }
-          }
-        })
-        await Promise.all(workers)
-      } else {
-        const concurrency = activeProvider === "ollama" ? 1 : Math.min(6, rows.length)
-        let cursor = 0
-
-        const workers = Array.from({ length: concurrency }, async () => {
-          while (cursor < rows.length && !batchCancel) {
-            const row = rows[cursor++]!
-            try {
-              const img = await resolveImageBase64(row.id)
-              if (!img) {
-                batchDone++
-                continue
-              }
-              const meta = await vision.analyzeBase64({
-                imageBase64: img.base64,
-                provider: activeProvider,
-                model,
-                paletteHint: img.palette,
-              })
-              await persistMeta(row.id, meta)
-            } catch (err) {
-              visionLastError = err instanceof Error ? err.message : "batch item failed"
-              if (activeProvider === "ollama") throw err
-            } finally {
-              batchDone++
-            }
-          }
-        })
-        await Promise.all(workers)
-      }
-
-      if (targetBoardId && !batchCancel) {
-        try {
-          await curateBoardDoc(targetBoardId, { provider: activeProvider, model, applyDirection: true })
-        } catch (err) {
-          visionLastError = err instanceof Error ? err.message : "board curation failed"
-        }
-      }
-    } catch (err) {
-      visionLastError = err instanceof Error ? err.message : "batch paused"
-    } finally {
-      batchRunning = false
-    }
   }
 
   async function importPinterestBoard(opts: {
@@ -477,68 +439,40 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       updatedAt: nowIso,
     })
 
-    // Automatic vision metadata generation on ingest (unless explicitly disabled)
+    // Every imported pin is queued for metadata unless this import opted out with analyze: false.
     let visionStarted = false
+    let visionQueued = 0
     let visionSkippedReason: string | undefined
-    const shouldAnalyze = opts.analyze !== false
-    if (shouldAnalyze && indexedItems.length > 0) {
-      const unanalyzed = indexedItems
-        .map((e) => index.getById(e.item.id))
-        .filter((r): r is IndexedImageRow => Boolean(r && !r.meta_json))
-
-      const checkReady = async (providerId: VisionProviderId) => {
-        if (providerId === "ollama") {
-          const ollama = await vision.inspectOllama()
-          if (!ollama.reachable) return { ready: false, reason: "Ollama not reachable" }
-          if (!opts.model && !ollama.selectedModel) return { ready: false, reason: "no vision-capable Ollama model available" }
-          return { ready: true }
-        }
-        const providerInfo = vision.listProviders(false).providers.find((p) => p.id === providerId)
-        return providerInfo?.available
-          ? { ready: true }
-          : { ready: false, reason: `${providerId} API key not configured` }
-      }
-
-      if (unanalyzed.length === 0) {
-        visionSkippedReason = "all pins already analyzed"
-        if (!saved.doc.critique) {
-          const activeProvider = await vision.resolveProvider(opts.provider)
-          const statusCheck = await checkReady(activeProvider)
-          if (statusCheck.ready) {
-            if (opts.waitForVision) {
-              const curated = await curateBoardDoc(saved.doc.id, {
-                board: saved.doc,
-                provider: activeProvider,
-                model: opts.model,
-                applyDirection: true,
-              })
-              saved.doc = curated.doc
-            } else {
-              void curateBoardDoc(saved.doc.id, {
-                board: saved.doc,
-                provider: activeProvider,
-                model: opts.model,
-                applyDirection: true,
-              }).catch(() => {})
-            }
-          }
-        }
-      } else if (batchRunning) {
-        visionSkippedReason = "another vision batch is already running"
+    if (indexedItems.length > 0) {
+      for (const { item } of indexedItems) index.setMetaSkip(item.id, opts.analyze === false)
+      if (opts.analyze === false) {
+        visionSkippedReason = "analysis disabled for this import"
       } else {
-        const activeProvider = await vision.resolveProvider(opts.provider)
-        const statusCheck = await checkReady(activeProvider)
-        if (!statusCheck.ready) {
-          visionSkippedReason = statusCheck.reason
-        } else {
-          visionStarted = true
-          if (opts.waitForVision) {
-            await runVisionBatchRows(unanalyzed, opts.model, saved.doc.id, activeProvider)
+        const unanalyzed = indexedItems
+          .map((e) => index.getById(e.item.id))
+          .filter((r): r is IndexedImageRow => Boolean(r && !r.meta_json))
+        visionQueued = unanalyzed.length
+        if (opts.waitForVision) {
+          const activeProvider = await vision.resolveProvider(opts.provider)
+          const ready = await queue.providerReady(activeProvider, opts.model)
+          if (!ready.ready) {
+            visionSkippedReason = `${ready.reason}; pins stay queued`
+          } else {
+            visionStarted = true
+            await queue.runRows(unanalyzed, { provider: activeProvider, model: opts.model })
+            try {
+              await queue.critiqueIfReady(saved.doc.id, { provider: activeProvider, model: opts.model })
+            } catch (err) {
+              visionLastError = err instanceof Error ? err.message : "board curation failed"
+            }
             const refreshed = (await store.listBoards()).docs.find((d) => d.id === saved.doc.id)
             if (refreshed) saved.doc = refreshed
-          } else {
-            void runVisionBatchRows(unanalyzed, opts.model, saved.doc.id, activeProvider)
           }
+        } else if (queue.enabled) {
+          visionStarted = unanalyzed.length > 0 || queue.needsCritique(saved.doc)
+          queue.kick("import")
+        } else {
+          visionSkippedReason = "background analysis is off; pins stay queued"
         }
       }
     }
@@ -561,17 +495,19 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       boardPalette: saved.doc.boardPalette,
       graphSyncedCount,
       visionStarted,
+      visionQueued,
       visionSkippedReason,
       visionStatus: await buildVisionStatus(),
     }
   }
 
-  return async function handleRequest(req: Request): Promise<Response> {
+  async function handleRequest(req: Request): Promise<Response> {
     if (req.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS })
     }
     return withCors(await routeRequest(req))
   }
+  return Object.assign(handleRequest, { queue })
 
   async function routeRequest(req: Request): Promise<Response> {
     const url = new URL(req.url)
@@ -743,7 +679,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
               await importPinterestBoard({
                 url: rawUrl,
                 boardId: body.boardId,
-                analyze: body.analyze ?? true,
+                analyze: parseAnalyzeFlag(body.analyze),
                 provider: body.provider,
                 model: body.model,
               }),
@@ -779,7 +715,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           return Response.json(
             await finalizeIngest({
               item,
-              analyze: Boolean(body.analyze),
+              analyze: parseAnalyzeFlag(body.analyze),
               provider: body.provider,
               model: body.model,
               boardId: body.boardId,
@@ -811,7 +747,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           typeof form.get("title") === "string" && String(form.get("title")).trim()
             ? String(form.get("title")).trim()
             : file.name || `upload-${hash}`
-        const analyze = form.get("analyze") === "true" || form.get("analyze") === "1"
+        const analyze = parseAnalyzeFlag(form.get("analyze"))
         const model = typeof form.get("model") === "string" ? String(form.get("model")).trim() || undefined : undefined
         const boardId =
           typeof form.get("boardId") === "string" ? String(form.get("boardId")).trim() || undefined : undefined
@@ -894,7 +830,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
             url: rawUrl,
             boardId: body.boardId,
             boardName: body.boardName,
-            analyze: body.analyze ?? true,
+            analyze: parseAnalyzeFlag(body.analyze),
             provider: body.provider,
             model: body.model,
             waitForVision: body.waitForVision,
@@ -926,12 +862,14 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         return Response.json({ ok: false, error: "invalid json" }, { status: 400 })
       }
       try {
-        const curated = await curateBoardDoc(id, {
-          board: body.board,
-          provider: body.provider,
-          model: body.model,
-          applyDirection: body.applyDirection ?? true,
-        })
+        const curated = await queue.exclusive(() =>
+          curateBoardDoc(id, {
+            board: body.board,
+            provider: body.provider,
+            model: body.model,
+            applyDirection: body.applyDirection ?? true,
+          }),
+        )
         return Response.json({ ok: true, ...curated })
       } catch (err) {
         return Response.json(
@@ -958,6 +896,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         return Response.json({ ok: false, error: "items array required" }, { status: 400 })
       }
       const saved = await store.saveBoard({ ...body, id })
+      queue.kick("board-save")
       return Response.json({ ok: true, ...saved })
     }
 
@@ -987,12 +926,14 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         return Response.json({ ok: false, error: "url or filePath required" }, { status: 400 })
       }
       try {
+        const analyze = parseAnalyzeFlag(body.analyze)
+        // Analysis runs after extraction, through the queue's lock, so it never overlaps a queue chunk.
         const res = await ingestVideo({
           url: body.url,
           filePath: body.filePath,
           outDir: body.outDir,
           frames: body.frames,
-          analyze: Boolean(body.analyze),
+          analyze: false,
           provider: body.provider,
           model: body.model,
           boardId: body.boardId,
@@ -1000,7 +941,16 @@ export function createRequestHandler(deps: ServerDeps = {}) {
           store,
           vision,
         })
-        return Response.json({ ok: true, ...res })
+        index.setVideoMetaSkip(res.video.id, analyze === false)
+        let analysisError = res.analysisError
+        if (analyze === true) {
+          const ok = await queue.analyzeVideo(res.video.id, { provider: body.provider, model: body.model })
+          if (!ok) analysisError = index.getVideoRow(res.video.id)?.meta_error ?? "video analysis failed"
+          res.video = index.getVideoById(res.video.id) ?? res.video
+        } else if (analyze === undefined) {
+          queue.kick("video")
+        }
+        return Response.json({ ok: true, ...res, analysisError, queued: analyze === undefined })
       } catch (err) {
         return Response.json(
           { ok: false, error: err instanceof Error ? err.message : "video ingest failed" },
@@ -1042,23 +992,11 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         body = (await req.json()) as typeof body
       } catch {}
       try {
-        const gridBase64 = await imageFileToJpegBase64(row.grid_path, 640)
-        if (!gridBase64) return Response.json({ ok: false, error: "missing grid image" }, { status: 404 })
-        const video = index.rowToVideoReference(row)
-        const meta = await vision.analyzeVideoGrid({
-          gridBase64,
-          title: video.title,
-          channel: video.channel,
-          durationSec: video.durationSec,
-          colorScript: video.colorScript,
-          transcriptExcerpt: video.transcriptExcerpt,
-          provider: body.provider,
-          model: body.model,
-        })
-        index.setVideoMeta(id, meta)
+        if (!existsSync(row.grid_path)) return Response.json({ ok: false, error: "missing grid image" }, { status: 404 })
+        const ok = await queue.analyzeVideo(id, { provider: body.provider, model: body.model })
+        if (!ok) throw new Error(index.getVideoRow(id)?.meta_error ?? "video analysis failed")
         const updated = index.getVideoById(id)!
-        await store.upsertVideoReference(updated)
-        return Response.json({ ok: true, video: updated, meta, status: await buildVisionStatus() })
+        return Response.json({ ok: true, video: updated, meta: updated.meta, status: await buildVisionStatus() })
       } catch (err) {
         return Response.json(
           { ok: false, error: err instanceof Error ? err.message : "video analysis failed" },
@@ -1103,13 +1041,18 @@ export function createRequestHandler(deps: ServerDeps = {}) {
       }
       try {
         visionLastError = null
-        const meta = await vision.analyzeBase64({
-          imageBase64: img.base64,
-          provider: body.provider,
-          model: body.model,
-          paletteHint: img.palette,
-        })
-        if (body.id) index.setMeta(body.id, meta)
+        const meta = await queue.exclusive(() =>
+          vision.analyzeBase64({
+            imageBase64: img.base64,
+            provider: body.provider,
+            model: body.model,
+            paletteHint: img.palette,
+          }),
+        )
+        if (body.id) {
+          index.setMeta(body.id, meta)
+          queue.kick("analyze") // copies the new metadata onto boards that pin this image
+        }
         return Response.json({ ok: true, meta, cached: false, status: await buildVisionStatus() })
       } catch (err) {
         visionLastError = err instanceof Error ? err.message : "analysis failed"
@@ -1121,9 +1064,6 @@ export function createRequestHandler(deps: ServerDeps = {}) {
     }
 
     if (url.pathname === "/api/vision/batch" && req.method === "POST") {
-      if (batchRunning) {
-        return Response.json({ ok: true, alreadyRunning: true, status: await buildVisionStatus() })
-      }
       let limit = 5
       let provider: VisionProviderId | undefined
       let model: string | undefined
@@ -1144,19 +1084,39 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         if (typeof body?.wait === "boolean") wait = body.wait
       } catch {}
 
+      // A manual batch is an explicit request: it also lifts a stop and includes opted-out images.
+      queue.resume()
       const rows = index.listUnanalyzedRows(limit, source)
       if (wait) {
-        await runVisionBatchRows(rows, model, undefined, provider)
-        return Response.json({ ok: true, completed: batchDone, status: await buildVisionStatus() })
+        const res = await queue.runRows(rows, { provider, model })
+        return Response.json({
+          ok: true,
+          completed: res.analyzed + res.failed,
+          analyzed: res.analyzed,
+          failed: res.failed,
+          status: await buildVisionStatus(),
+        })
       }
-      void runVisionBatchRows(rows, model, undefined, provider)
+      void queue.runRows(rows, { provider, model }).catch((err) => {
+        visionLastError = err instanceof Error ? err.message : "batch failed"
+      })
 
       return Response.json({ ok: true, started: rows.length, status: await buildVisionStatus() })
     }
 
     if (url.pathname === "/api/vision/stop" && req.method === "POST") {
-      batchCancel = true
+      queue.stop()
       return Response.json({ ok: true, status: await buildVisionStatus() })
+    }
+
+    if (url.pathname === "/api/vision/queue" && req.method === "GET") {
+      return Response.json({ ok: true, queue: await queue.status() }, { headers: { "cache-control": "no-store" } })
+    }
+
+    if (url.pathname === "/api/vision/retry-failed" && req.method === "POST") {
+      const reset = index.resetFailedMeta(MAX_META_ATTEMPTS)
+      queue.resume()
+      return Response.json({ ok: true, reset, queue: await queue.status() })
     }
 
     if (url.pathname === "/api/vision/unload" && req.method === "POST") {
@@ -1192,13 +1152,18 @@ if (import.meta.main) {
   await writeFile(serverPidFile(), String(process.pid), "utf8")
 
   const index = new VisualIndex()
+  const handler = createRequestHandler({
+    index,
+    autoVision: process.env.TURTLE_MOODBOARD_AUTO_ANALYZE !== "0",
+  })
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
-    fetch: createRequestHandler({ index }),
+    fetch: handler,
   })
 
   console.log(`turtle-moodboard server on http://127.0.0.1:${server.port}`)
+  handler.queue.start()
 
   // Kick off incremental background indexing of local graphd images if index is empty
   if (index.getStatus().indexedImages === 0) {
@@ -1206,6 +1171,7 @@ if (import.meta.main) {
   }
 
   const shutdown = () => {
+    handler.queue.dispose()
     server.stop()
     index.close()
     process.exit(0)

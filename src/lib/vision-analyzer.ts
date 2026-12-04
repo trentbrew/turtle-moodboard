@@ -17,7 +17,7 @@ export const DEFAULT_CLOUD_MODELS: Record<Exclude<VisionProviderId, "ollama">, s
   gemini: process.env.TURTLE_MOODBOARD_GEMINI_MODEL || "gemini-2.5-flash-lite",
   openai: process.env.TURTLE_MOODBOARD_OPENAI_MODEL || "gpt-4o-mini",
   anthropic: process.env.TURTLE_MOODBOARD_ANTHROPIC_MODEL || "claude-3-5-haiku-latest",
-  agy: process.env.TURTLE_MOODBOARD_AGY_MODEL || "gemini-3.8-flash-low",
+  agy: process.env.TURTLE_MOODBOARD_AGY_MODEL || "gemini-4-hydrogen-low",
 }
 
 const VISION_NAME_PATTERNS: ReadonlyArray<{ re: RegExp; weight: number }> = [
@@ -631,14 +631,15 @@ export class VisionAnalyzer {
       this.agyBin,
       "--model",
       model,
-      "--effort",
-      "low",
       "--disable-slash-commands",
       "--output-format",
       "json",
       "--json-schema",
       JSON.stringify(schema),
     ]
+    if (!/(?:-(?:low|medium|high|xhigh|minimal)|\((?:Low|Medium|High|XHigh)\))$/i.test(model)) {
+      args.splice(3, 0, "--effort", "low")
+    }
     for (const dir of [...new Set(dirs)]) {
       args.push("--add-dir", dir)
     }

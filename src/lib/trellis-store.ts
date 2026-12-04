@@ -61,26 +61,78 @@ function hubHeaders(hub: HubTarget): Record<string, string> {
   return h
 }
 
-function hubEntityToBoard(entity: {
+/** Parse a hub attribute that may already be a value or a JSON-encoded string. */
+function asJson<T>(value: unknown): T | undefined {
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value) as T
+    } catch {
+      return undefined
+    }
+  }
+  return value as T | undefined
+}
+
+/**
+ * One entity from `GET /entities`.
+ *
+ * The hub returns `{ data: [...], total, limit, offset }` and projects every
+ * stored fact onto the entity root (`src/schema/entity-projection.ts` in
+ * `trentbrew/trellis`), so attributes arrive flat. Hand-written fixtures and
+ * proxied/older hosts use `{ entities: [...] }` with a nested `attributes`
+ * object instead, so both layouts are accepted.
+ */
+export interface HubEntity {
   id: string
+  type?: string
   attributes?: Record<string, unknown>
   attrs?: Record<string, unknown>
-}): MoodboardDoc | null {
-  const attrs = (entity.attributes ?? entity.attrs ?? {}) as Record<string, unknown>
+  [key: string]: unknown
+}
+
+const ENTITY_META_KEYS = new Set(["id", "type", "attributes", "attrs", "createdAt", "updatedAt"])
+
+export function hubEntityList(body: unknown): HubEntity[] {
+  if (!body || typeof body !== "object") return []
+  const rec = body as Record<string, unknown>
+  const list = Array.isArray(rec.data) ? rec.data : Array.isArray(rec.entities) ? rec.entities : []
+  return list.filter(
+    (e): e is HubEntity => !!e && typeof e === "object" && typeof (e as HubEntity).id === "string",
+  )
+}
+
+export function hubEntityAttrs(entity: HubEntity): Record<string, unknown> {
+  const nested = (entity.attributes ?? entity.attrs ?? {}) as Record<string, unknown>
+  const flat: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(entity)) {
+    if (ENTITY_META_KEYS.has(key)) continue
+    flat[key] = value
+  }
+  return { ...nested, ...flat }
+}
+
+function hubEntityToBoard(entity: HubEntity): MoodboardDoc | null {
+  const attrs = hubEntityAttrs(entity)
   if (attrs.archived === true) return null
-  if (!Array.isArray(attrs.items)) return null
+  const items = asJson<MoodboardDoc["items"]>(attrs.items)
+  if (!Array.isArray(items)) return null
+  const tags = asJson<unknown>(attrs.tags)
+  const boardPalette = asJson<unknown>(attrs.boardPalette)
+  const critique = asJson<unknown>(attrs.critique)
   return {
     id: entity.id,
     name: typeof attrs.name === "string" ? attrs.name : entity.id.replace(/^moodboard:/, ""),
     direction: typeof attrs.direction === "string" ? attrs.direction : "",
-    tags: Array.isArray(attrs.tags) ? attrs.tags.filter((t): t is string => typeof t === "string") : [],
+    tags: Array.isArray(tags) ? tags.filter((t): t is string => typeof t === "string") : [],
     linkedStyleGuideId: typeof attrs.linkedStyleGuideId === "string" ? attrs.linkedStyleGuideId : undefined,
-    items: attrs.items as MoodboardDoc["items"],
-    boardPalette: Array.isArray(attrs.boardPalette)
-      ? (attrs.boardPalette as string[])
-      : synthesizeBoardPalette((attrs.items as MoodboardDoc["items"]).map((i) => i.palette ?? [])),
+    items,
+    boardPalette: Array.isArray(boardPalette)
+      ? (boardPalette as string[])
+      : synthesizeBoardPalette(items.map((i) => i.palette ?? [])),
     critique:
-      attrs.critique && typeof attrs.critique === "object" ? (attrs.critique as FroggoCritique) : undefined,
+      critique && typeof critique === "object" && !Array.isArray(critique)
+        ? (critique as FroggoCritique)
+        : undefined,
     updatedAt: typeof attrs.updatedAt === "string" ? attrs.updatedAt : new Date().toISOString(),
   }
 }
@@ -131,10 +183,8 @@ export class MoodboardStore {
         })
         if (res.ok) {
           hubConnected = true
-          const body = (await res.json()) as {
-            entities?: Array<{ id: string; attributes?: Record<string, unknown>; attrs?: Record<string, unknown> }>
-          }
-          for (const ent of body.entities ?? []) {
+          const body = await res.json()
+          for (const ent of hubEntityList(body)) {
             const doc = hubEntityToBoard(ent)
             if (doc) merged.set(doc.id, doc)
           }
@@ -267,13 +317,24 @@ export class MoodboardStore {
 
   /** Update an existing item's synaesthetic metadata across any saved boards containing it. */
   async updateItemMetaOnBoards(itemId: string, meta: SynaestheticMeta, targetBoardId?: string): Promise<void> {
+    await this.applyItemMetaToBoards(new Map([[itemId, meta]]), targetBoardId)
+  }
+
+  /**
+   * Copy synaesthetic metadata onto every saved board that pins these items, in one read and at
+   * most one save per board. Returns the ids of the boards that changed.
+   */
+  async applyItemMetaToBoards(metas: Map<string, SynaestheticMeta>, targetBoardId?: string): Promise<string[]> {
+    if (metas.size === 0) return []
     const { docs } = await this.listBoards()
     const normTarget = targetBoardId ? normalizeBoardId(targetBoardId) : null
+    const changedIds: string[] = []
     for (const doc of docs) {
       if (normTarget && doc.id !== normTarget) continue
       let changed = false
       const nextItems = doc.items.map((item) => {
-        if (item.id !== itemId) return item
+        const meta = metas.get(item.id)
+        if (!meta) return item
         changed = true
         return {
           ...item,
@@ -283,8 +344,10 @@ export class MoodboardStore {
       })
       if (changed) {
         await this.saveBoard({ ...doc, items: nextItems })
+        changedIds.push(doc.id)
       }
     }
+    return changedIds
   }
 
   /** Pin an ingested item onto a Moodboard (creating it if needed) and sync. */
@@ -364,17 +427,16 @@ export class MoodboardStore {
           signal: AbortSignal.timeout(1500),
         })
         if (res.ok) {
-          const body = (await res.json()) as {
-            entities?: Array<{ id: string; attributes?: Record<string, unknown>; attrs?: Record<string, unknown> }>
-          }
-          for (const ent of body.entities ?? []) {
-            const attrs = (ent.attributes ?? ent.attrs ?? {}) as Record<string, unknown>
-            if (attrs.archived === true || !Array.isArray(attrs.swatches)) continue
+          const body = await res.json()
+          for (const ent of hubEntityList(body)) {
+            const attrs = hubEntityAttrs(ent)
+            const swatches = asJson<unknown>(attrs.swatches)
+            if (attrs.archived === true || !Array.isArray(swatches)) continue
             byId.set(ent.id, {
               id: ent.id,
               name: typeof attrs.name === "string" ? attrs.name : ent.id,
               direction: typeof attrs.direction === "string" ? attrs.direction : undefined,
-              swatches: attrs.swatches as StyleGuideSummary["swatches"],
+              swatches: swatches as StyleGuideSummary["swatches"],
             })
           }
         }

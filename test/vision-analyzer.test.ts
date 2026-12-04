@@ -168,7 +168,7 @@ describe("VisionAnalyzer resource guardrails", () => {
     expect(meta.model).toBe("gemini-2.5-flash-lite")
   })
 
-  test("falls back to agy CLI with gemini-3.8-flash-low when API keys are unset", async () => {
+  test("falls back to agy CLI with gemini-4-hydrogen-low when API keys are unset", async () => {
     const dir = makeTempDir()
     const img1 = join(dir, "a.webp")
     const img2 = join(dir, "b.webp")
@@ -234,7 +234,8 @@ describe("VisionAnalyzer resource guardrails", () => {
       { id: "pinterest:1", filePath: img1 },
       { id: "pinterest:2", filePath: img2 },
     ])
-    expect(capturedArgs).toContain("gemini-3.8-flash-low")
+    expect(capturedArgs).toContain("gemini-4-hydrogen-low")
+    expect(capturedArgs).not.toContain("--effort")
     expect(capturedArgs).toContain("--add-dir")
     expect(batch.get("pinterest:1")?.mood).toBe("quiet geometry")
     expect(batch.get("pinterest:2")?.synaesthesia.keySignature).toBe("G major")

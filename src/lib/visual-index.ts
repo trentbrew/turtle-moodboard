@@ -33,7 +33,29 @@ export interface IndexedImageRow {
   timestamp_sec: number | null
   thumb_path: string | null
   indexed_at: string
+  /** Vision queue bookkeeping (see src/lib/vision-queue.ts). */
+  meta_attempts?: number
+  meta_error?: string | null
+  meta_retry_at?: number
+  meta_skip?: number
 }
+
+/** Counts that describe the background vision queue. */
+export interface MetaQueueCounts {
+  /** Unanalyzed, eligible now or after a retry delay. */
+  pending: number
+  /** Waiting on a retry delay after a failed attempt. */
+  waitingRetry: number
+  /** Gave up after the maximum number of attempts. */
+  failed: number
+  /** Opted out at ingest with `analyze: false`. */
+  skipped: number
+  /** Earliest pending retry time (ms epoch), if any row is waiting. */
+  nextRetryAt: number | null
+}
+
+/** Sources the queue analyzes automatically. Local library images only when pinned; video keyframes via their video. */
+const QUEUE_EXCLUDED_SOURCES = "('local', 'video')"
 
 export interface VideoRow {
   id: string
@@ -53,6 +75,10 @@ export interface VideoRow {
   tags_json: string
   meta_json: string | null
   created_at: string
+  meta_attempts?: number
+  meta_error?: string | null
+  meta_retry_at?: number
+  meta_skip?: number
 }
 
 export interface SearchOptions {
@@ -214,6 +240,25 @@ export class VisualIndex {
     if (!colNames.has("timestamp_sec")) {
       this.db.run("ALTER TABLE images ADD COLUMN timestamp_sec REAL;")
     }
+    // Vision queue bookkeeping on both images and videos
+    const videoCols = new Set(
+      (this.db.query("PRAGMA table_info(videos)").all() as Array<{ name: string }>).map((c) => c.name),
+    )
+    for (const [table, names] of [
+      ["images", colNames],
+      ["videos", videoCols],
+    ] as const) {
+      if (!names.has("meta_attempts")) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN meta_attempts INTEGER NOT NULL DEFAULT 0;`)
+      }
+      if (!names.has("meta_error")) this.db.run(`ALTER TABLE ${table} ADD COLUMN meta_error TEXT;`)
+      if (!names.has("meta_retry_at")) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN meta_retry_at INTEGER NOT NULL DEFAULT 0;`)
+      }
+      if (!names.has("meta_skip")) {
+        this.db.run(`ALTER TABLE ${table} ADD COLUMN meta_skip INTEGER NOT NULL DEFAULT 0;`)
+      }
+    }
   }
 
   close(): void {
@@ -303,8 +348,124 @@ export class VisualIndex {
     const existingTags = JSON.parse(existing.tags_json) as string[]
     const mergedTags = [...new Set([...existingTags, ...meta.tags])]
     this.db
-      .query("UPDATE images SET meta_json = ?1, tags_json = ?2 WHERE id = ?3")
+      .query(
+        "UPDATE images SET meta_json = ?1, tags_json = ?2, meta_attempts = 0, meta_error = NULL, meta_retry_at = 0, meta_skip = 0 WHERE id = ?3",
+      )
       .run(JSON.stringify(meta), JSON.stringify(mergedTags), id)
+  }
+
+  /** Record a failed analysis attempt; the queue retries after `retryAt` until it hits its attempt cap. */
+  recordMetaFailure(id: string, error: string, retryAt: number): void {
+    this.db
+      .query(
+        "UPDATE images SET meta_attempts = meta_attempts + 1, meta_error = ?1, meta_retry_at = ?2 WHERE id = ?3",
+      )
+      .run(error.slice(0, 500), retryAt, id)
+  }
+
+  /** Opt an image in or out of automatic analysis (`analyze: false` at ingest). */
+  setMetaSkip(id: string, skip: boolean): void {
+    this.db.query("UPDATE images SET meta_skip = ?1 WHERE id = ?2").run(skip ? 1 : 0, id)
+  }
+
+  /**
+   * Images the queue should analyze now: unanalyzed, not opted out, under the attempt cap and past
+   * their retry time. Local library images and video keyframes are excluded unless listed in
+   * `includeIds` (local images pinned to a board).
+   */
+  listQueuedRows(opts: { limit: number; now: number; maxAttempts: number; includeIds?: Iterable<string> }): IndexedImageRow[] {
+    const rows = this.db
+      .query(
+        `SELECT * FROM images WHERE meta_json IS NULL AND meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at <= ?2
+         AND source NOT IN ${QUEUE_EXCLUDED_SOURCES} ORDER BY mtime DESC LIMIT ?3`,
+      )
+      .all(opts.maxAttempts, opts.now, opts.limit) as IndexedImageRow[]
+    if (rows.length >= opts.limit || !opts.includeIds) return rows
+    for (const id of opts.includeIds) {
+      if (rows.length >= opts.limit) break
+      const row = this.getById(id)
+      if (!row || row.source === "video" || rows.some((r) => r.id === id)) continue
+      if (row.meta_json || row.meta_skip || (row.meta_attempts ?? 0) >= opts.maxAttempts) continue
+      if ((row.meta_retry_at ?? 0) > opts.now) continue
+      rows.push(row)
+    }
+    return rows
+  }
+
+  /** Whether an image still counts as waiting for analysis (not analyzed, opted out or given up on). */
+  isMetaPending(row: IndexedImageRow, maxAttempts: number): boolean {
+    return !row.meta_json && !row.meta_skip && (row.meta_attempts ?? 0) < maxAttempts
+  }
+
+  getMetaQueueCounts(now: number, maxAttempts: number, includeIds: Iterable<string> = []): MetaQueueCounts {
+    const base = this.db
+      .query(
+        `SELECT
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at > ?2 THEN 1 ELSE 0 END) AS waiting,
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts >= ?1 THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN meta_skip = 1 THEN 1 ELSE 0 END) AS skipped,
+           MIN(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at > ?2 THEN meta_retry_at END) AS next_retry
+         FROM images WHERE meta_json IS NULL AND source NOT IN ${QUEUE_EXCLUDED_SOURCES}`,
+      )
+      .get(maxAttempts, now) as {
+      pending: number | null
+      waiting: number | null
+      failed: number | null
+      skipped: number | null
+      next_retry: number | null
+    }
+    const counts: MetaQueueCounts = {
+      pending: base.pending ?? 0,
+      waitingRetry: base.waiting ?? 0,
+      failed: base.failed ?? 0,
+      skipped: base.skipped ?? 0,
+      nextRetryAt: base.next_retry ?? null,
+    }
+    for (const id of includeIds) {
+      const row = this.getById(id)
+      if (!row || row.source !== "local" || row.meta_json) continue
+      if (row.meta_skip) counts.skipped++
+      else if ((row.meta_attempts ?? 0) >= maxAttempts) counts.failed++
+      else {
+        counts.pending++
+        const retryAt = row.meta_retry_at ?? 0
+        if (retryAt > now) {
+          counts.waitingRetry++
+          counts.nextRetryAt = counts.nextRetryAt === null ? retryAt : Math.min(counts.nextRetryAt, retryAt)
+        }
+      }
+    }
+    const videos = this.db
+      .query(
+        `SELECT
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 THEN 1 ELSE 0 END) AS pending,
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at > ?2 THEN 1 ELSE 0 END) AS waiting,
+           SUM(CASE WHEN meta_skip = 0 AND meta_attempts >= ?1 THEN 1 ELSE 0 END) AS failed,
+           SUM(CASE WHEN meta_skip = 1 THEN 1 ELSE 0 END) AS skipped,
+           MIN(CASE WHEN meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at > ?2 THEN meta_retry_at END) AS next_retry
+         FROM videos WHERE meta_json IS NULL`,
+      )
+      .get(maxAttempts, now) as typeof base
+    counts.pending += videos.pending ?? 0
+    counts.waitingRetry += videos.waiting ?? 0
+    counts.failed += videos.failed ?? 0
+    counts.skipped += videos.skipped ?? 0
+    if (videos.next_retry !== null) {
+      counts.nextRetryAt = counts.nextRetryAt === null ? videos.next_retry : Math.min(counts.nextRetryAt, videos.next_retry)
+    }
+    return counts
+  }
+
+  /** Give failed images and videos a fresh set of attempts. Returns how many were reset. */
+  resetFailedMeta(maxAttempts: number): number {
+    const a = this.db
+      .query("UPDATE images SET meta_attempts = 0, meta_retry_at = 0 WHERE meta_json IS NULL AND meta_attempts >= ?1")
+      .run(maxAttempts)
+    const b = this.db
+      .query("UPDATE videos SET meta_attempts = 0, meta_retry_at = 0 WHERE meta_json IS NULL AND meta_attempts >= ?1")
+      .run(maxAttempts)
+    return Number(a.changes) + Number(b.changes)
   }
 
   getAnalyzedCount(): number {
@@ -448,10 +609,34 @@ export class VisualIndex {
     this.db
       .query("UPDATE videos SET meta_json = ?1, tags_json = ?2 WHERE id = ?3")
       .run(JSON.stringify(meta), JSON.stringify(mergedTags), id)
+    this.db
+      .query("UPDATE videos SET meta_attempts = 0, meta_error = NULL, meta_retry_at = 0, meta_skip = 0 WHERE id = ?1")
+      .run(id)
     // Also mirror metadata onto all keyframes belonging to this video so frame searches match it
     this.db
       .query("UPDATE images SET meta_json = ?1 WHERE video_id = ?2")
       .run(JSON.stringify(meta), id)
+  }
+
+  recordVideoMetaFailure(id: string, error: string, retryAt: number): void {
+    this.db
+      .query(
+        "UPDATE videos SET meta_attempts = meta_attempts + 1, meta_error = ?1, meta_retry_at = ?2 WHERE id = ?3",
+      )
+      .run(error.slice(0, 500), retryAt, id)
+  }
+
+  setVideoMetaSkip(id: string, skip: boolean): void {
+    this.db.query("UPDATE videos SET meta_skip = ?1 WHERE id = ?2").run(skip ? 1 : 0, id)
+  }
+
+  listQueuedVideoRows(opts: { limit: number; now: number; maxAttempts: number }): VideoRow[] {
+    return this.db
+      .query(
+        `SELECT * FROM videos WHERE meta_json IS NULL AND meta_skip = 0 AND meta_attempts < ?1 AND meta_retry_at <= ?2
+         ORDER BY created_at DESC LIMIT ?3`,
+      )
+      .all(opts.maxAttempts, opts.now, opts.limit) as VideoRow[]
   }
 
   async indexLocalFile(opts: {

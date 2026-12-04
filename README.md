@@ -13,6 +13,33 @@ A **Same Energy**-inspired visual search, moodboard curation, and palette-extrac
 - **Trellis Hub Curation**: Pin references with notes and tags into `Moodboard` entities synced to Trellis Hub (`:4310`, with local JSON fallback) and link directly to `StyleGuide` entities.
 - **Chrome Extension (`extension/`)**: Right-click any image, use the hover-to-clip picker (`Alt+Shift+M`), or scan page images to download, extract OKLCH swatches, ingest a `VisualReference` into Trellis Hub, and optionally run on-the-fly Ollama synaesthetic analysis.
 
+## Vision metadata queue
+
+Every ingested image gets synaesthetic metadata, and every board gets a Jean Froggo critique
+once all its pins are analyzed. The queue is the index: any image without `meta_json` is waiting,
+so nothing is lost on restart and no ingest is skipped because another run is busy.
+
+- **Ingest flag** (`analyze` on uploads, URL imports, Pinterest imports, videos, the extension):
+  `true` analyzes inline and waits, omitted queues it for the background, `false` opts it out.
+- **What it analyzes**: everything except local library images (only when pinned to a board) and
+  video keyframes (analyzed once per video).
+- **Retries**: 1, 4, 16, 64 min, then the image counts as failed (`POST /api/vision/retry-failed`
+  resets). Three failed chunks in a row pause the queue for 5 min, doubling to 1 h.
+- **Critiques** run when no pin on the board is still waiting, and again when a pin is newer than
+  the critique. A critique fills an empty or "Imported from Pinterest" direction; it never replaces
+  a written one.
+- **Status**: `GET /api/vision/queue`. `POST /api/vision/stop` pauses it until a manual batch,
+  `POST /api/vision/retry-failed`, or a restart. `TURTLE_MOODBOARD_AUTO_ANALYZE=0` turns it off.
+
+The queue only drains while the server runs. To keep it running:
+
+```bash
+ln -s ~/repos/trentbrew/turtle-moodboard/systemd/turtle-moodboard.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now turtle-moodboard
+```
+
+The service holds port 19557, which `bun run dev` also needs: stop it while running the dev server.
+
 ## Chrome Extension
 
 Load `extension/` in Chrome (`chrome://extensions` → Developer mode → **Load unpacked**) or register it with Omarchy/Chromium:
@@ -26,11 +53,16 @@ turtle moodboard install-extension
 ```bash
 bun install
 bun run dev      # Vite dev server on http://127.0.0.1:19557
+bun run dev:api  # Bun API server on 127.0.0.1:19558 (proxied by `dev`)
 bun run build    # Production build into dist/
-bun run server   # Serve dist/ and /api/* on 127.0.0.1:19557
+bun run server   # Serve dist/ and /api/* on 127.0.0.1:19557 (single process)
 bun run check    # TypeScript check
 bun test         # Run test suite
 ```
+
+`bun run dev` alone serves the UI without persistence; run `bun run dev:api` in a
+second terminal for a live hub/local store. Point the proxy elsewhere with
+`TURTLE_MOODBOARD_API_URL`.
 
 ## Roadmap & Notes
 

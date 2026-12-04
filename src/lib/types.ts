@@ -52,6 +52,24 @@ export interface OllamaModelInfo {
   warning?: string
 }
 
+/** Background vision queue state (src/lib/vision-queue.ts). */
+export interface VisionQueueStatus {
+  enabled: boolean
+  running: boolean
+  stopped: boolean
+  pausedUntil: string | null
+  /** Items processed in the current (or last) run. */
+  done: number
+  /** Items that run found waiting when it started. */
+  total: number
+  pending: number
+  waitingRetry: number
+  failed: number
+  skipped: number
+  boardsAwaitingCritique: number
+  lastError: string | null
+}
+
 export interface VisionStatus {
   provider: VisionProviderId
   providers: VisionProviderInfo[]
@@ -65,6 +83,7 @@ export interface VisionStatus {
   batchDone: number
   batchTotal: number
   lastError: string | null
+  queue?: VisionQueueStatus
 }
 
 export interface VideoKeyframe {

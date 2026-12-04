@@ -6,6 +6,7 @@
   "description": "Same Energy-inspired visual search, moodboard curation, and palette extraction studio for TurtleOS and Trellis",
   "scripts": {
     "dev": "vite",
+    "dev:api": "TURTLE_MOODBOARD_PORT=19558 bun run src/server.ts",
     "build": "vite build",
     "server": "bun run src/server.ts",
     "check": "tsc --noEmit",

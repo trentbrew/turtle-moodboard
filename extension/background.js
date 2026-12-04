@@ -142,7 +142,8 @@ export async function clipImage({ imageUrl, pageUrl, title, tabId, analyze, boar
           url: imageUrl,
           pageUrl,
           title,
-          analyze: shouldAnalyze,
+          // Unchecked means "queue it": the server analyzes every clip in the background.
+          analyze: shouldAnalyze || undefined,
           boardId: targetBoardId || undefined,
         }),
       })
@@ -203,7 +204,7 @@ export async function clipVideo({ pageUrl, tabId, analyze, boardId }) {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         url: pageUrl,
-        analyze: shouldAnalyze,
+        analyze: shouldAnalyze || undefined,
         boardId: targetBoardId || undefined,
       }),
     })

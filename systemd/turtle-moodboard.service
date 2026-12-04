@@ -1,0 +1,18 @@
+[Unit]
+Description=turtle-moodboard: studio API on :19557 and the background vision queue
+# agy reads its credentials from the session keyring, so run inside the graphical session.
+PartOf=graphical-session.target
+After=graphical-session.target trellis-hub.service
+Wants=trellis-hub.service
+
+[Service]
+WorkingDirectory=%h/repos/trentbrew/turtle-moodboard
+ExecStart=%h/.local/share/mise/installs/bun/latest/bin/bun run src/server.ts
+Environment=TURTLE_MOODBOARD_AGY_BIN=%h/.local/share/mise/installs/antigravity-cli/latest/agy
+# Set TURTLE_MOODBOARD_AUTO_ANALYZE=0 here to serve without the background queue.
+Restart=on-failure
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=graphical-session.target

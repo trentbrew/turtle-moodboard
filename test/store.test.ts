@@ -22,6 +22,23 @@ afterEach(() => {
   }
 })
 
+/**
+ * `GET /entities` as the hub actually answers it (`trentbrew/trellis`): a `data`
+ * page with every stored fact projected flat onto the entity root. Fixtures that
+ * return `{ entities: [...] }` with a nested `attributes` object test a shape no
+ * hub version has served, which is how the read path stayed broken.
+ */
+function hubListResponse(
+  matching: Array<{ id: string; type: string; attributes: Record<string, unknown> }>,
+) {
+  return Response.json({
+    data: matching.map((e) => ({ id: e.id, type: e.type, ...e.attributes })),
+    total: matching.length,
+    limit: 100,
+    offset: 0,
+  })
+}
+
 function makeBoard(id = "moodboard:brutalist-warm"): MoodboardDoc {
   return {
     id,
@@ -72,7 +89,7 @@ describe("MoodboardStore and HTTP server", () => {
       if (url.pathname === "/entities" && method === "GET") {
         const type = url.searchParams.get("type")
         const matching = [...entities.values()].filter((e) => !type || e.type === type)
-        return Response.json({ entities: matching })
+        return hubListResponse(matching)
       }
       if (url.pathname.startsWith("/entities/") && method === "PUT") {
         const id = decodeURIComponent(url.pathname.slice("/entities/".length))
@@ -133,7 +150,7 @@ describe("MoodboardStore and HTTP server", () => {
       const method = init?.method ?? "GET"
       if (url.pathname === "/entities" && method === "GET") {
         const type = url.searchParams.get("type")
-        return Response.json({ entities: [...entities.values()].filter((e) => !type || e.type === type) })
+        return hubListResponse([...entities.values()].filter((e) => !type || e.type === type))
       }
       if (url.pathname.startsWith("/entities/") && method === "PUT") {
         const id = decodeURIComponent(url.pathname.slice("/entities/".length))
@@ -260,7 +277,7 @@ describe("MoodboardStore and HTTP server", () => {
       const method = init?.method ?? "GET"
       if (url.pathname === "/entities" && method === "GET") {
         const type = url.searchParams.get("type")
-        return Response.json({ entities: [...entities.values()].filter((e) => !type || e.type === type) })
+        return hubListResponse([...entities.values()].filter((e) => !type || e.type === type))
       }
       if (url.pathname.startsWith("/entities/") && method === "PUT") {
         const id = decodeURIComponent(url.pathname.slice("/entities/".length))
@@ -596,5 +613,67 @@ describe("MoodboardStore and HTTP server", () => {
     expect(curBody.doc.tags).toContain("froggo")
 
     index.close()
+  })
+
+  test("reads a board that exists only on the hub (data page, flat attributes)", async () => {
+    const dir = makeTempDir()
+    const board = makeBoard("moodboard:from-hub")
+    const { id, ...attrs } = board
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/entities" && (init?.method ?? "GET") === "GET") {
+        return hubListResponse([{ id, type: "Moodboard", attributes: attrs }])
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const store = new MoodboardStore({
+      storePath: join(dir, "boards.json"),
+      hub: { url: "http://127.0.0.1:4310" },
+      fetchImpl: fakeFetch,
+    })
+
+    const listed = await store.listBoards()
+    expect(listed.hubConnected).toBe(true)
+    expect(listed.docs.map((d) => d.id)).toEqual(["moodboard:from-hub"])
+    expect(listed.docs[0]!.items[0]!.palette).toHaveLength(5)
+  })
+
+  test("accepts a legacy nested entities page with JSON-encoded attributes", async () => {
+    const dir = makeTempDir()
+    const board = makeBoard("moodboard:legacy")
+    const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = new URL(String(input))
+      if (url.pathname === "/entities" && (init?.method ?? "GET") === "GET") {
+        return Response.json({
+          entities: [
+            {
+              id: board.id,
+              type: "Moodboard",
+              attributes: {
+                name: board.name,
+                tags: JSON.stringify(board.tags),
+                items: JSON.stringify(board.items),
+                boardPalette: JSON.stringify(["#141619", "#F4F1EA"]),
+                updatedAt: board.updatedAt,
+              },
+            },
+          ],
+        })
+      }
+      return new Response("not found", { status: 404 })
+    }) as typeof fetch
+
+    const store = new MoodboardStore({
+      storePath: join(dir, "boards.json"),
+      hub: { url: "http://127.0.0.1:4310" },
+      fetchImpl: fakeFetch,
+    })
+
+    const listed = await store.listBoards()
+    expect(listed.docs).toHaveLength(1)
+    expect(listed.docs[0]!.tags).toEqual(board.tags)
+    expect(listed.docs[0]!.items).toHaveLength(1)
+    expect(listed.docs[0]!.boardPalette).toEqual(["#141619", "#F4F1EA"])
   })
 })
