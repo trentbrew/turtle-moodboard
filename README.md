@@ -1,5 +1,8 @@
 # Turtle Moodboard
 
+> [!IMPORTANT]
+> **This is not TurtleOS.** It is closer to **TrentOS** — diet dogfood built for my own workflow and machine setup. Expect personal defaults and local dependencies (`turtle-graphd`, `turtle secret`, `systemd`, etc.) rather than a general-purpose release.
+
 A **Same Energy**-inspired visual search, moodboard curation, and palette-extraction studio built with Svelte 5, Vite, Bun, and SQLite, designed to pair with [`turtle-palette`](https://github.com/trentbrew/turtle-palette) and persist boards in Trellis.
 
 ## Features
