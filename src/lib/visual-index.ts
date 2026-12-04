@@ -175,6 +175,7 @@ export class VisualIndex {
     this.graphd = opts.graphd ?? new GraphdClient()
 
     this.db = new Database(dbFile)
+    this.db.run("PRAGMA busy_timeout = 5000;")
     this.db.run("PRAGMA journal_mode = WAL;")
     this.db.run(`
       CREATE TABLE IF NOT EXISTS images (
@@ -771,6 +772,25 @@ export class VisualIndex {
     }
   }
 
+  /** Length of the stored embeddings (768 Gemini, 512 OpenCLIP), or 0 when there are none. */
+  embeddingDim(): number {
+    const row = this.db.query("SELECT length(clip_f32) AS n FROM images WHERE clip_f32 IS NOT NULL LIMIT 1").get() as {
+      n: number
+    } | null
+    return row ? row.n / 4 : 0
+  }
+
+  listUnembedded(source: string, limit = -1): Array<{ id: string; path: string }> {
+    const rows = this.db
+      .query("SELECT id, thumb_path, path_or_url FROM images WHERE clip_f32 IS NULL AND source = ?1 ORDER BY id LIMIT ?2")
+      .all(source, limit) as Array<{ id: string; thumb_path: string | null; path_or_url: string }>
+    return rows.map((r) => ({ id: r.id, path: r.thumb_path && existsSync(r.thumb_path) ? r.thumb_path : r.path_or_url }))
+  }
+
+  setEmbedding(id: string, vec: Float32Array): void {
+    this.db.query("UPDATE images SET clip_f32 = ?1 WHERE id = ?2").run(float32ToBytes(vec), id)
+  }
+
   async indexSemanticBatch(limit = 64): Promise<{ embedded: number; error?: string }> {
     const rows = this.db
       .query("SELECT id, thumb_path, path_or_url FROM images WHERE clip_f32 IS NULL LIMIT ?1")
@@ -841,8 +861,12 @@ export class VisualIndex {
         const palSim = targetPalette ? paletteOverlapSimilarity(targetPalette, rowPalette) : colSim
         if (targetClip && row.clip_f32) {
           const semSim = cosineSimilarity(targetClip, bytesToFloat32(row.clip_f32))
-          score = 0.65 * semSim + 0.2 * colSim + 0.15 * palSim
+          score = 0.9 * semSim + 0.05 * colSim + 0.05 * palSim
           reasons.push(`${Math.round(score * 100)}% energy match`)
+        } else if (targetClip) {
+          // Not embedded yet: color alone must not outrank a real visual match.
+          score = 0.05 * colSim + 0.05 * palSim
+          reasons.push("tone & palette only")
         } else {
           score = 0.55 * colSim + 0.45 * palSim
           reasons.push(`${Math.round(score * 100)}% tone & palette`)

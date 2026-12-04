@@ -40,6 +40,18 @@ systemctl --user daemon-reload && systemctl --user enable --now turtle-moodboard
 
 The service holds port 19557, which `bun run dev` also needs: stop it while running the dev server.
 
+## Visual embeddings
+
+`gemini-embedding-2` vectors drive "find similar" and text search. Images are sent to Google;
+only Pinterest imports are embedded unless you pass `--source`.
+
+```bash
+turtle secret run --env TURTLE_MOODBOARD_EMBED_KEY=gemini -- bun run embed   # stop and rerun any time
+turtle secret run --env TURTLE_MOODBOARD_EMBED_KEY=gemini -- bun run server  # text search needs the key too
+```
+
+Without the key, "find similar" still works on embedded images and text search falls back to keywords.
+
 ## Chrome Extension
 
 Load `extension/` in Chrome (`chrome://extensions` → Developer mode → **Load unpacked**) or register it with Omarchy/Chromium:

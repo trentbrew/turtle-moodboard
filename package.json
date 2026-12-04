@@ -9,6 +9,7 @@
     "dev:api": "TURTLE_MOODBOARD_PORT=19558 bun run src/server.ts",
     "build": "vite build",
     "server": "bun run src/server.ts",
+    "embed": "bun run src/cli/embed.ts",
     "check": "tsc --noEmit",
     "test": "bun test"
   },

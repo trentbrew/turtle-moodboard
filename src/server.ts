@@ -3,6 +3,7 @@ import { existsSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import { basename, extname, join } from "node:path"
 import { normalizeHex, synthesizeBoardPalette } from "./lib/color-signature"
+import { EMBED_KEY_ENV, embedPending, GEMINI_EMBED_DIM, GeminiEmbedder } from "./lib/gemini-embed"
 import { ArenaAdapter } from "./lib/sources/arena"
 import { parsePinterestBoardUrl, PinterestAdapter } from "./lib/sources/pinterest"
 import { SameEnergyAdapter } from "./lib/sources/same-energy"
@@ -87,6 +88,8 @@ export interface ServerDeps {
   vision?: VisionAnalyzer
   adapters?: VisualSourceAdapter[]
   pinterest?: PinterestAdapter
+  /** Gemini embeddings for text search. Defaults to the key in the environment, if any. */
+  embedder?: GeminiEmbedder | null
   fetchImpl?: typeof fetch
   distRoot?: string
   uploadsRoot?: string
@@ -110,6 +113,7 @@ export function createRequestHandler(deps: ServerDeps = {}) {
   const index = deps.index ?? new VisualIndex()
   const store = deps.store ?? new MoodboardStore()
   const vision = deps.vision ?? new VisionAnalyzer()
+  const embedder = deps.embedder !== undefined ? deps.embedder : GeminiEmbedder.fromEnv()
   const pinterest = deps.pinterest ?? new PinterestAdapter(fetchImpl)
   const adapters = deps.adapters ?? [new ArenaAdapter(fetchImpl), new SameEnergyAdapter(fetchImpl), pinterest]
   const distRoot = deps.distRoot ?? distDir()
@@ -541,7 +545,14 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         const body = (await req.json()) as { limit?: number }
         if (typeof body?.limit === "number" && body.limit > 0) limit = body.limit
       } catch {}
-      const result = await index.indexSemanticBatch(limit)
+      // Gemini and OpenCLIP vectors are not comparable, so an index keeps to one of them.
+      const dim = index.embeddingDim()
+      const useGemini = dim === GEMINI_EMBED_DIM || (dim === 0 && embedder !== null)
+      const result: { embedded: number; error?: string } = !useGemini
+        ? await index.indexSemanticBatch(limit)
+        : embedder
+          ? await embedPending(index, embedder, { limit })
+          : { embedded: 0, error: `Start the server with ${EMBED_KEY_ENV} to embed more images` }
       return Response.json({ ok: !result.error, ...result, status: index.getStatus() })
     }
 
@@ -571,7 +582,11 @@ export function createRequestHandler(deps: ServerDeps = {}) {
         source === "video"
       ) {
         let semanticVec: Float32Array | null = null
-        if (q.trim() && index.getStatus().semanticEmbeddings > 0) {
+        const dim = q.trim() ? index.embeddingDim() : 0
+        if (dim === GEMINI_EMBED_DIM) {
+          // Without a key this stays a keyword search.
+          semanticVec = (await embedder?.embedQuery(q.trim())) ?? null
+        } else if (dim > 0) {
           const sem = await index.runSemanticWorker({ op: "embed_text", query: q.trim() })
           if (sem.ok && sem.vector) semanticVec = new Float32Array(sem.vector)
         }

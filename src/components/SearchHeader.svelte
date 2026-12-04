@@ -202,9 +202,9 @@
           class="mini-btn"
           disabled={semanticBusy}
           onclick={onRunSemantic}
-          title="Compute OpenCLIP semantic embeddings via uv"
+          title="Compute semantic embeddings for images that have none"
         >
-          {semanticBusy ? "Embedding..." : "Embed Vibe (CLIP)"}
+          {semanticBusy ? "Embedding..." : "Embed Vibe"}
         </button>
       {/if}
 
